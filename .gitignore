@@ -151,6 +151,8 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -221,3 +223,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Raw execution traces
+traces/
+*.trace.jsonl
+*.request.json
+*.response.json
+
+# Local benchmark data and Finder metadata
+/data/
+.DS_Store
+
+# Keep development notes and raw evaluation artifacts local.
+/docs/*
+!/docs/public/
