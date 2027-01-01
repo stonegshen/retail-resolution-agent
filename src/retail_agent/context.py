@@ -5,18 +5,26 @@ from typing import get_args
 
 from tau2.environment.tool import Tool
 
-from .llm import ModelInput, proposal_reply_function, provider_functions
-from .state import CancellationAction, Intent, WorkflowState
+from .llm import (
+    ModelInput,
+    confirmation_route_function,
+    proposal_reply_function,
+    provider_functions,
+)
+from .state import CancellationAction, Intent, IntentHandling, WorkflowState
 from .tools import get_permitted_tools
 from .validation import (
     confirmation_reply,
+    correct_order_available,
     execution_in_scope,
     has_order_restriction,
     information_needed,
+    intent_function,
     matches_presentation,
     matches_write_order,
     order_change_targets,
     proposal_reasons,
+    set_order_available,
     verify_effects,
 )
 
@@ -30,12 +38,13 @@ For communication, choose only an allowed intent. Python writes every
 customer message. Never supply wording, template arguments or extra fields."""
 _CONVERSATION = """Use acknowledge for a simple acknowledgment and clarify for
 an unclear request."""
+_CONFIRMATION_RULE = "Only explicit approval counts. Classify unclear or conditional replies as ambiguous."
 _STAGE = {
     "identify": """Authenticate first, even if given a user ID. Prefer a customer-supplied
 email. If unavailable or unsuccessful, use first name, last name and ZIP.
 Use request_information with field identity only when identifiers are missing.
 Do not disclose account details.""",
-    "investigate": """Work on one cancellation. Identify changes or withdrawal first.
+    "investigate": f"""Work on one cancellation. Identify changes or withdrawal first.
 For a cancellation, record set_intent once. Python retrieves the authenticated
 profile. Then set_order using the customer request and authorized order list. Read
 the selected order. Do not repeat a completed step. Ask which order if unsure.
@@ -46,7 +55,7 @@ authorized read first. Never invent a reason or assume consent. Only propose
 a pending cancellation when the reason is clear. Do not ask for approval yourself.
 Propose only an exact cancellation and reason. Python presents the proposal.
 Interpret only the immediately following reply using the original message indices.
-Only explicit approval counts. Classify unclear or conditional replies as ambiguous.
+{_CONFIRMATION_RULE}
 Ask for missing information. Do not authorize or execute an action.""",
     "execute_and_verify": """Only acknowledge the recorded result. Python controls
 outcome communication. Never generate outcome or refund text.""",
@@ -122,7 +131,13 @@ def _outcome(state: WorkflowState) -> dict:
 
 
 def _functions(
-    state: WorkflowState, tools: list[Tool], *, proposal_reply_classifier: bool
+    state: WorkflowState,
+    tools: list[Tool],
+    *,
+    proposal_reply_classifier: bool,
+    independent_confirmation: bool,
+    first_customer_decision: bool,
+    intent_handling: IntentHandling,
 ) -> list[dict]:
     stage = state.stage
     pending_confirmation_reply = confirmation_reply(state) is not None
@@ -131,6 +146,18 @@ def _functions(
     hidden = set()
     if stage == "investigate" and not pending_confirmation_reply:
         hidden.add("interpret_confirmation")
+    available_intent = intent_function(
+        state,
+        first_customer_decision=first_customer_decision,
+        intent_handling=intent_handling,
+    )
+    hidden.update({"set_intent", "change_intent"} - {available_intent})
+    if not set_order_available(state, first_customer_decision=first_customer_decision):
+        hidden.add("set_order")
+    if not correct_order_available(
+        state, first_customer_decision=first_customer_decision
+    ):
+        hidden.add("dispute_order_details")
     choices = {}
     if stage in ("identify", "investigate"):
         fields = (
@@ -149,13 +176,17 @@ def _functions(
             },
             "respond": {"kind": kinds},
         }
-        choices["set_intent"] = {
-            "intent": tuple(
-                intent for intent in get_args(Intent) if intent != state.intent
-            )
-        }
-        if state.customer_details is not None:
-            choices["set_order"] = {"order_id": order_change_targets(state)}
+        if available_intent is not None:
+            choices[available_intent] = {
+                "intent": tuple(
+                    intent for intent in get_args(Intent) if intent != state.intent
+                )
+            }
+        targets = order_change_targets(state)
+        if not targets:
+            hidden.add("set_order")
+        elif state.customer_details is not None:
+            choices["set_order"] = {"order_id": targets}
     if stage == "investigate":
         choices["propose_action"] = {"action.reason": proposal_reasons(state)}
     functions = provider_functions(
@@ -163,11 +194,20 @@ def _functions(
         get_permitted_tools(state, "llm", tools),
         hidden=frozenset(hidden),
         choices=choices,
+        intent_handling=intent_handling,
     )
     if pending_confirmation_reply:
-        for tool in functions:
+        for index, tool in enumerate(functions):
             function = tool["function"]
-            if addition := _CONFIRMATION_DESCRIPTIONS.get(function["name"]):
+            name = function["name"]
+            if independent_confirmation and name == "interpret_confirmation":
+                functions[index] = confirmation_route_function()
+            elif independent_confirmation and name == "respond":
+                function["description"] += (
+                    " Route ordinary replies about the exact proposal, including uncertainty "
+                    "and conditional replies, to interpret_confirmation."
+                )
+            elif addition := _CONFIRMATION_DESCRIPTIONS.get(name):
                 function["description"] += " " + addition
     return functions
 
@@ -179,6 +219,9 @@ def build_context(
     *,
     correction: bool = False,
     proposal_reply_classifier: bool = False,
+    independent_confirmation: bool = False,
+    first_customer_decision: bool = False,
+    intent_handling: IntentHandling = "intent-legacy",
 ) -> ModelInput:
     stage = state.stage
     if (
@@ -190,7 +233,19 @@ def build_context(
         or (stage != "identify" and not state.authenticated)
     ):
         raise ValueError("Inference unavailable for this workflow")
-    instructions = [_GLOBAL, _STAGE[stage]]
+    route_confirmation = (
+        independent_confirmation
+        and stage == "investigate"
+        and confirmation_reply(state) is not None
+    )
+    stage_instructions = _STAGE[stage]
+    if route_confirmation:
+        stage_instructions = stage_instructions.replace(
+            _CONFIRMATION_RULE,
+            "Use interpret_confirmation to submit ordinary replies about the exact proposal. "
+            "Python and Jev determine their meaning. Do not classify them yourself.",
+        )
+    instructions = [_GLOBAL, stage_instructions]
     if stage in ("identify", "investigate"):
         instructions.append(_CONVERSATION)
     data = {
@@ -255,7 +310,13 @@ def build_context(
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ],
         tools=_functions(
-            state, tools, proposal_reply_classifier=proposal_reply_classifier
+            state,
+            tools,
+            proposal_reply_classifier=proposal_reply_classifier,
+            independent_confirmation=route_confirmation,
+            first_customer_decision=first_customer_decision,
+            intent_handling=intent_handling,
         ),
         feedback=data.get("feedback"),
+        independent_confirmation=route_confirmation,
     )

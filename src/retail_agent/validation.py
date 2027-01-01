@@ -2,7 +2,7 @@
 
 import re
 from math import isfinite
-from typing import Annotated, get_args
+from typing import Annotated, Literal, get_args
 
 from pydantic import Field, TypeAdapter
 from tau2.data_model.message import AssistantMessage, UserMessage
@@ -24,6 +24,7 @@ from .state import (
     EmailLookup,
     ExecutionResult,
     IdentityLookup,
+    IntentHandling,
     ItemLookup,
     NameZipLookup,
     OrderDetails,
@@ -264,18 +265,54 @@ def proposal_reasons(state: WorkflowState) -> tuple[str, ...]:
     )
 
 
+def model_order_read_targets(state: WorkflowState) -> tuple[str, ...]:
+    """Return authorized orders whose details have not already been verified."""
+    allowed = _allowed_orders(state)
+    order = state.order_details
+    if (
+        order is not None
+        and order.user_id == state.customer_id
+        and state.session_customer_id in (None, order.user_id)
+        and order.order_id in allowed
+    ):
+        return tuple(order_id for order_id in allowed if order_id != order.order_id)
+    return allowed
+
+
 def model_read_relevant(state: WorkflowState, name: str) -> bool:
     # The bound proposal already has an authorized profile and pending order.
     # A correction can clear those facts and make the reads available again.
-    return name not in {
-        "get_user_details",
-        "get_order_details",
-    } or not confirmation_reply(state)
+    if name in {"get_user_details", "get_order_details"} and confirmation_reply(state):
+        return False
+    return name != "get_order_details" or bool(model_order_read_targets(state))
 
 
 def has_order_restriction(state: WorkflowState) -> bool:
     order = cancellation_order(state)
     return bool(order and order.status != "pending")
+
+
+def intent_function(
+    state: WorkflowState,
+    *,
+    first_customer_decision: bool,
+    intent_handling: IntentHandling,
+) -> Literal["set_intent", "change_intent"] | None:
+    """Return the intent function eligible for this decision."""
+    if state.stage not in ("identify", "investigate"):
+        return None
+    if state.intent is None:
+        return "set_intent"
+    if not first_customer_decision:
+        return None
+    return "change_intent" if intent_handling == "intent-split" else "set_intent"
+
+
+def set_order_available(state: WorkflowState, *, first_customer_decision: bool) -> bool:
+    """Allow initial selection and customer-triggered changes to an existing target."""
+    return state.stage in ("identify", "investigate") and (
+        state.target_order_id is None or first_customer_decision
+    )
 
 
 def information_needed(state: WorkflowState, field: str) -> bool:
@@ -325,14 +362,30 @@ def check_communication(
 
 
 def order_change_targets(state: WorkflowState) -> tuple[str, ...]:
-    """Offer other valid targets from the authenticated profile."""
+    """Preserve profile ordering and limit selection to customer evidence."""
+    references = customer_order_references(state)
+    if state.customer_details is None:
+        return tuple(ref for ref in references if ref != state.target_order_id)
     profile = current_customer_profile(state)
     if not profile:
         return ()
     return tuple(
         order_id
         for order_id in profile.order_ids
-        if order_id != state.target_order_id and _ORDER_ID.fullmatch(order_id)
+        if order_id != state.target_order_id
+        and order_id in references
+        and _ORDER_ID.fullmatch(order_id)
+    )
+
+
+def correct_order_available(
+    state: WorkflowState, *, first_customer_decision: bool
+) -> bool:
+    return (
+        first_customer_decision
+        and state.stage in ("identify", "investigate")
+        and state.target_order_id is not None
+        and state.order_verified
     )
 
 
@@ -370,17 +423,7 @@ def normalize_order_reference(reference: str) -> str:
     )
 
 
-def check_target(state: WorkflowState, order_id: str) -> str:
-    canonical = normalize_order_reference(order_id)
-    profile = current_customer_profile(state)
-    if state.customer_details is not None and (
-        profile is None or canonical not in profile.order_ids
-    ):
-        raise DecisionRejected(
-            "unauthorized_order_reference",
-            "The reference is outside the verified profile.",
-            "Use an authorized order that matches the customer's request, or ask them to clarify.",
-        )
+def customer_order_references(state: WorkflowState) -> tuple[str, ...]:
     # A newer order reference supersedes older turns. Subsequent turns without
     # order references, such as identity or reason replies, retain the evidence.
     for message in reversed(state.conversation_history[state.identity_history_start :]):
@@ -394,11 +437,25 @@ def check_target(state: WorkflowState, order_id: str) -> str:
                 or _ORDER_LABEL.search(text, 0, match.start())
             ]
             if references:
-                if any(
-                    normalize_order_reference(ref) == canonical for ref in references
-                ):
-                    return canonical
-                break
+                return tuple(
+                    dict.fromkeys(normalize_order_reference(ref) for ref in references)
+                )
+    return ()
+
+
+def check_target(state: WorkflowState, order_id: str) -> str:
+    canonical = normalize_order_reference(order_id)
+    profile = current_customer_profile(state)
+    if state.customer_details is not None and (
+        profile is None or canonical not in profile.order_ids
+    ):
+        raise DecisionRejected(
+            "unauthorized_order_reference",
+            "The reference is outside the verified profile.",
+            "Use an authorized order that matches the customer's request, or ask them to clarify.",
+        )
+    if canonical in customer_order_references(state):
+        return canonical
     raise DecisionRejected(
         "unsupported_order_reference",
         "The current customer evidence does not support this order reference.",

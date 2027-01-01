@@ -1,5 +1,9 @@
 """Coordinate the cancellation workflow through τ-bench."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from logging import getLogger
+
 from tau2.agent.base_agent import ValidAgentInputMessage, is_valid_agent_history_message
 from tau2.data_model.message import (
     AssistantMessage,
@@ -10,8 +14,16 @@ from tau2.data_model.message import (
 )
 from tau2.environment.tool import Tool
 
+from .confirmation_d import (
+    Classification,
+    ClassificationOutcome,
+    ConfirmationClassifier,
+    evaluate_classification,
+)
 from .context import build_context
+from .jev import ConsentEvaluation, ConsentState, project_consent_state
 from .llm import (
+    ConfirmationRoute,
     Decision,
     InterpretConfirmation,
     InterpretProposalReply,
@@ -30,6 +42,7 @@ from .state import (
     EmailLookup,
     ExecutionResult,
     IdentityEvidence,
+    IntentHandling,
     ItemDetails,
     ItemLookup,
     NameZipLookup,
@@ -60,16 +73,22 @@ from .validation import (
     check_investigation_order,
     check_target,
     confirmation_reply,
+    correct_order_available,
     current_customer_profile,
     execution_in_scope,
     has_read_evidence,
+    intent_function,
     matches_presentation,
     matches_write_order,
     normalize_order_reference,
     proposal_reasons,
+    set_order_available,
     validate_cancellation,
     verify_effects,
 )
+
+ConsentVerifier = Callable[[ConsentState], ConsentEvaluation]
+logger = getLogger(__name__)
 
 
 def _record(state: WorkflowState, message: Message) -> None:
@@ -247,7 +266,10 @@ def request_decision(
     tools: list[Tool],
     *,
     proposal_reply_classifier: bool = False,
+    independent_confirmation: bool = False,
     allow_format_correction: bool = True,
+    first_customer_decision: bool = False,
+    intent_handling: IntentHandling = "intent-legacy",
 ) -> Decision | None:
     """Allow one format correction within the step budget. Never dispatch here."""
     evidence_retry = int(
@@ -260,6 +282,9 @@ def request_decision(
             tools,
             correction=attempt > 0,
             proposal_reply_classifier=proposal_reply_classifier,
+            independent_confirmation=independent_confirmation,
+            first_customer_decision=first_customer_decision,
+            intent_handling=intent_handling,
         )
         if not context.tools:
             return None
@@ -568,6 +593,8 @@ _IDENTIFY = (
 )
 _FAILED = "I couldn't safely continue this request. I haven't made any changes."
 _CLARIFY = "Could you clarify what you'd like me to do?"
+_DECLINED = "I won't proceed with that cancellation. What would you like to do instead?"
+_STOPPED = "I've stopped the request. No changes were made."
 
 
 def render_confirmation(action: CancellationAction) -> str:
@@ -615,16 +642,58 @@ def _present(state: WorkflowState, action: CancellationAction) -> str:
     return state.presentation.question
 
 
+@dataclass(frozen=True)
+class _ConfirmationGrant:
+    binding: Confirmation
+    projection: ConsentState
+
+
+def _trace_confirmation(state: WorkflowState, **updates: object) -> None:
+    record = state.inferences[-1]
+    trace = record.confirmation_check or {}
+    state.inferences[-1] = record.model_copy(
+        update={"confirmation_check": trace | updates}
+    )
+
+
 def _start_cancellation(
-    state: WorkflowState, action: CancellationAction, tools: list[Tool], start: int
+    state: WorkflowState,
+    action: CancellationAction,
+    tools: list[Tool],
+    start: int,
+    *,
+    independent_confirmation: bool,
+    grant: _ConfirmationGrant | None,
 ) -> str | AssistantMessage:
     """Validate and emit in the approval invocation, without another inference."""
+    if independent_confirmation:
+        if (
+            grant is None
+            or grant.binding != state.confirmed_action
+            or grant.binding.action != action
+            or not matches_presentation(state, grant.binding)
+            or state.presentation.question != grant.projection.confirmation_question
+            or state.conversation_history[grant.binding.reply_index].content
+            != grant.projection.customer_reply
+        ):
+            _trace_confirmation(state, write_status="missing_or_stale_authorization")
+            _discard_presentation(state)
+            return _CLARIFY
+        _trace_confirmation(
+            state, write_status="business_validation", attempted_action=action.name
+        )
     state.stage = "validate"
     if state.step_count < state.step_limit:
         state.step_count += 1
     result = validate_cancellation(state, action)
     state.validation_result = result
     if not result.valid:
+        if independent_confirmation:
+            _trace_confirmation(
+                state,
+                write_status="business_veto",
+                business_blockers=[error.code for error in result.errors],
+            )
         state.last_error = result.errors[0]
         state.confirmed_action = None
         state.presentation = None
@@ -638,6 +707,8 @@ def _start_cancellation(
     try:
         pending, message = prepare_cancellation(state, tools)
     except ValueError:
+        if independent_confirmation:
+            _trace_confirmation(state, write_status="emission_blocked")
         state.validation_result = None
         state.last_error = WorkflowError(
             code="write_blocked", message="Unable to issue the validated request."
@@ -648,11 +719,17 @@ def _start_cancellation(
         return _FAILED
     state.retry_count = 0
     state.last_error = None
-    return _register_call(state, pending, message, start)
+    emitted = _register_call(state, pending, message, start)
+    if independent_confirmation:
+        _trace_confirmation(
+            state, write_status="emitted", write_call_id=pending.call_id
+        )
+    return emitted
 
 
 def _bound_confirmation_action(
-    state: WorkflowState, decision: InterpretConfirmation | InterpretProposalReply
+    state: WorkflowState,
+    decision: InterpretConfirmation | InterpretProposalReply | ConfirmationRoute,
 ) -> CancellationAction:
     reference = confirmation_reply(state)
     if (
@@ -667,16 +744,120 @@ def _bound_confirmation_action(
     return action
 
 
+def _classify_bound_reply(
+    state: WorkflowState,
+    decision: ConfirmationRoute,
+    classifier: ConfirmationClassifier,
+) -> tuple[ClassificationOutcome | None, _ConfirmationGrant | None]:
+    _trace_confirmation(
+        state,
+        proposal_index=decision.proposal_index,
+        reply_index=decision.reply_index,
+        jev_invoked=False,
+    )
+    try:
+        action = _bound_confirmation_action(state, decision)
+    except ValueError:
+        _trace_confirmation(state, status="invalid_binding")
+        return None, None
+    binding = Confirmation(
+        action=action,
+        proposal_index=decision.proposal_index,
+        reply_index=decision.reply_index,
+    )
+    projection = project_consent_state(state)
+    if projection is None or state.step_count >= state.step_limit:
+        _trace_confirmation(state, status="confirmation_unavailable")
+        return None, None
+    _trace_confirmation(
+        state,
+        jev_invoked=True,
+        transaction={"name": action.name, "reason": action.reason},
+    )
+    try:
+        result = classifier.infer(projection)
+    except Exception:  # noqa: BLE001 - Any classifier failure blocks the write.
+        logger.warning("Independent confirmation classifier failed")
+        _trace_confirmation(state, status="provider_failure")
+        return None, None
+    if not isinstance(result, Classification):
+        _trace_confirmation(state, status="invalid_classification")
+        return None, None
+    _trace_confirmation(state, classification=result.model_dump(mode="json"))
+    if (
+        confirmation_reply(state) != binding
+        or project_consent_state(state) != projection
+    ):
+        _trace_confirmation(state, status="binding_changed")
+        return None, None
+    outcome = evaluate_classification(
+        result, classifier.routing_thresholds, classifier.authorization_thresholds
+    )
+    grant = (
+        _ConfirmationGrant(binding, projection)
+        if outcome.authorization.passed
+        else None
+    )
+    _trace_confirmation(
+        state,
+        status="evaluated",
+        authorization=outcome.authorization.model_dump(mode="json"),
+        routing=outcome.routing.model_dump(mode="json") if outcome.routing else None,
+    )
+    return outcome, grant
+
+
 def _interpret(
-    state: WorkflowState, decision: InterpretConfirmation, tools: list[Tool], start: int
+    state: WorkflowState,
+    decision: InterpretConfirmation,
+    tools: list[Tool],
+    start: int,
+    *,
+    consent_verifier: ConsentVerifier | None = None,
+    independent_confirmation: bool = False,
+    grant: _ConfirmationGrant | None = None,
 ) -> str | AssistantMessage:
     action = _bound_confirmation_action(state, decision)
+    if decision.interpretation == "approved" and consent_verifier is not None:
+        if state.step_count >= state.step_limit:
+            _discard_presentation(state)
+            state.status = "terminated"
+            state.termination_reason = "step_limit_reached"
+            state.resolution = _FAILED
+            return _FAILED
+        projection = project_consent_state(state)
+        if projection is None or state.stage != "investigate":
+            raise ValueError("No current confirmation to verify")
+        try:
+            verdict = consent_verifier(projection)
+        except Exception:  # noqa: BLE001 - Any verifier failure blocks the write.
+            # No provider or application detail belongs in the customer reply.
+            logger.warning("Consent verifier failed before returning a verdict")
+            verdict = None
+        if project_consent_state(state) != projection:
+            _discard_presentation(state)
+            return _CLARIFY
+        if (
+            not isinstance(verdict, ConsentEvaluation)
+            or not verdict.passed
+            or verdict.blockers
+            or verdict.technical_failure
+        ):
+            _discard_presentation(state)
+            return _present(state, action)
     apply_confirmation(state, decision)
     if decision.interpretation == "approved":
-        return _start_cancellation(state, action, tools, start)
+        return _start_cancellation(
+            state,
+            action,
+            tools,
+            start,
+            independent_confirmation=independent_confirmation,
+            grant=grant,
+        )
     if decision.interpretation == "ambiguous":
         return _present(state, action)
-    return "I won't proceed with that cancellation. What would you like to do instead?"
+    return _DECLINED
 
 
 _READ_UNAVAILABLE = "I couldn't verify that information. Could you check the details?"
@@ -746,30 +927,84 @@ def _decide(
     policy: str,
     tools: list[Tool],
     *,
+    customer_input: bool,
+    intent_handling: IntentHandling,
     proposal_reply_classifier: bool = False,
+    consent_verifier: ConsentVerifier | None = None,
+    confirmation_classifier: ConfirmationClassifier | None = None,
 ) -> str | AssistantMessage:
     """Apply internal decisions until one question, reply or read is ready."""
     rejected = False
     delegated = False
+    declined: CancellationAction | None = None
     start = len(state.inferences)
     # Up to four internal decisions, each with at most one format correction.
-    for _ in range(4):
+    for decision_index in range(4):
         if state.step_count >= state.step_limit:
             break
-        if delegated:
-            decision = request_decision(
-                state, policy, tools, allow_format_correction=False
-            )
-        elif proposal_reply_classifier:
-            decision = request_decision(
-                state, policy, tools, proposal_reply_classifier=True
-            )
-        else:
-            decision = request_decision(state, policy, tools)
+        first_customer_decision = customer_input and decision_index == 0
+        decision = request_decision(
+            state,
+            policy,
+            tools,
+            proposal_reply_classifier=proposal_reply_classifier and not delegated,
+            independent_confirmation=confirmation_classifier is not None
+            and not delegated,
+            allow_format_correction=not delegated,
+            first_customer_decision=first_customer_decision,
+            intent_handling=intent_handling,
+        )
         if decision is None:
             break
         try:
             match decision:
+                case ConfirmationRoute():
+                    if confirmation_classifier is None or delegated:
+                        raise ValueError("Independent confirmation is unavailable")
+                    outcome, grant = _classify_bound_reply(
+                        state, decision, confirmation_classifier
+                    )
+                    if grant is not None:
+                        return _interpret(
+                            state,
+                            InterpretConfirmation(
+                                decision_type="interpret_confirmation",
+                                interpretation="approved",
+                                proposal_index=decision.proposal_index,
+                                reply_index=decision.reply_index,
+                            ),
+                            tools,
+                            start,
+                            independent_confirmation=True,
+                            grant=grant,
+                        )
+                    route = outcome.routing if outcome is not None else None
+                    action = state.proposed_action
+                    if route is not None and route.decline_proposal:
+                        state.proposed_action = None
+                    _discard_presentation(state)
+                    if route is None:
+                        return _CLARIFY
+                    match route.destination:
+                        case "reconfirm" if action is not None:
+                            return _present(state, action)
+                        case "decline":
+                            return _DECLINED
+                        case "terminate":
+                            apply_objective_change(
+                                state,
+                                UpdateObjective(
+                                    decision_type="update_objective",
+                                    change="withdraw_request",
+                                ),
+                            )
+                            return _STOPPED
+                        case "investigate":
+                            declined = action if route.decline_proposal else None
+                            delegated = True
+                            continue
+                        case _:
+                            return _CLARIFY
                 case InterpretProposalReply():
                     if not proposal_reply_classifier or delegated:
                         raise ValueError("Proposal classification is unavailable")
@@ -809,6 +1044,40 @@ def _decide(
                     )
                     return message
                 case UpdateObjective():
+                    if decision.change == "set_intent":
+                        expected = intent_function(
+                            state,
+                            first_customer_decision=first_customer_decision,
+                            intent_handling=intent_handling,
+                        )
+                        if (
+                            expected is None
+                            or state.inferences[-1].function_name != expected
+                        ):
+                            raise DecisionRejected(
+                                "intent_change_unavailable",
+                                "The objective cannot be reconsidered during this decision.",
+                                "Continue with the recorded objective or ask the customer for clarification.",
+                            )
+                    if (
+                        decision.change == "correct_order"
+                        and not correct_order_available(
+                            state, first_customer_decision=first_customer_decision
+                        )
+                    ):
+                        raise DecisionRejected(
+                            "order_correction_unavailable",
+                            "Order evidence cannot be invalidated during this decision.",
+                            "Continue with the current order or ask the customer for clarification.",
+                        )
+                    if decision.change == "set_order" and not set_order_available(
+                        state, first_customer_decision=first_customer_decision
+                    ):
+                        raise DecisionRejected(
+                            "order_change_unavailable",
+                            "The selected order cannot be reconsidered during this decision.",
+                            "Continue with the selected order or ask the customer for clarification.",
+                        )
                     if decision.change == "set_order":
                         canonical = check_target(state, decision.order_id)
                         decision = decision.model_copy(update={"order_id": canonical})
@@ -826,7 +1095,7 @@ def _decide(
                         )
                     apply_objective_change(state, decision)
                     if state.status == "terminated":
-                        return "I've stopped the request. No changes were made."
+                        return _STOPPED
                     if decision.change == "identity_changed":
                         return _IDENTIFY
                     if profile_request := _collect_profile(state, tools, start):
@@ -847,9 +1116,17 @@ def _decide(
                             )
                         }
                     )
+                    if action == declined:
+                        raise ValueError("The customer declined this proposal")
                     return _present(state, action)
                 case InterpretConfirmation():
-                    return _interpret(state, decision, tools, start)
+                    if confirmation_classifier is not None:
+                        raise ValueError(
+                            "Luna cannot authorize a Configuration D reply"
+                        )
+                    return _interpret(
+                        state, decision, tools, start, consent_verifier=consent_verifier
+                    )
                 case RequestInformation() | Respond():
                     evidence = check_communication(state, decision)
                     if (
@@ -990,7 +1267,16 @@ def handle_message(
     policy: str = "",
     tools: list[Tool] | None = None,
     proposal_reply_classifier: bool = False,
+    consent_verifier: ConsentVerifier | None = None,
+    confirmation_classifier: ConfirmationClassifier | None = None,
+    intent_handling: IntentHandling = "intent-legacy",
 ) -> tuple[AssistantMessage, WorkflowState]:
+    if consent_verifier is not None and proposal_reply_classifier:
+        raise ValueError("Experimental consent verification requires Configuration B")
+    if confirmation_classifier is not None and (
+        consent_verifier is not None or proposal_reply_classifier
+    ):
+        raise ValueError("Configuration D cannot be combined with C or the Jev veto")
     first = state.status == "initialized"
     pending = state.pending_tool_call
     start = len(state.inferences)
@@ -1071,7 +1357,14 @@ def handle_message(
         output = "I can't access the retail service right now."
     else:
         output = _decide(
-            state, policy, tools, proposal_reply_classifier=proposal_reply_classifier
+            state,
+            policy,
+            tools,
+            customer_input=isinstance(message, UserMessage),
+            intent_handling=intent_handling,
+            proposal_reply_classifier=proposal_reply_classifier,
+            consent_verifier=consent_verifier,
+            confirmation_classifier=confirmation_classifier,
         )
     if (
         state.last_error

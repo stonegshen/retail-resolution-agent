@@ -10,11 +10,13 @@ import litellm
 from openai import APIError
 from pydantic import Field, NonNegativeInt, ValidationError, model_validator
 
+from .model import chat_options, model_name
 from .state import (
     CancellationAction,
     IdentityLookup,
     InferenceRecord,
     Intent,
+    IntentHandling,
     InvestigationRead,
     NonBlank,
     ReadCall,
@@ -74,6 +76,12 @@ class InterpretConfirmation(Snapshot):
     reply_index: NonNegativeInt
 
 
+class ConfirmationRoute(Snapshot):
+    decision_type: Literal["route_confirmation"]
+    proposal_index: NonNegativeInt
+    reply_index: NonNegativeInt
+
+
 class InterpretProposalReply(Snapshot):
     decision_type: Literal["interpret_proposal_reply"]
     interpretation: Literal[
@@ -123,6 +131,7 @@ Decision = Annotated[
     | SuggestEscalation
     | ProposeAction
     | InterpretConfirmation
+    | ConfirmationRoute
     | InterpretProposalReply,
     Field(discriminator="decision_type"),
 ]
@@ -166,6 +175,11 @@ _INTERNAL_DESCRIPTIONS = {
     ),
 }
 # Each entry specifies its only provider argument and its model-facing description.
+_OBJECTIVE_CHANGES = {
+    "change_intent": "set_intent",
+    "dispute_order_details": "correct_order",
+}
+
 _OBJECTIVE_FUNCTIONS = {
     "set_intent": (
         "intent",
@@ -174,6 +188,14 @@ _OBJECTIVE_FUNCTIONS = {
             "requests a different operation while confirmation is pending. Use `unsupported` when "
             "the new objective falls outside the currently supported workflow. Do not restate "
             "an unchanged objective or use this function for ordinary confirmation replies."
+        ),
+    ),
+    "change_intent": (
+        "intent",
+        (
+            "Replace the current objective only when the customer's latest message expresses a "
+            "different goal. Supplying requested information, correcting an order ID, providing "
+            "a cancellation reason, or continuing the existing request does not constitute an objective change."
         ),
     ),
     "set_order": (
@@ -190,12 +212,12 @@ _OBJECTIVE_FUNCTIONS = {
             "should be used. Provide new identifiers through the permitted lookup functions."
         ),
     ),
-    "correct_order": (
+    "dispute_order_details": (
         None,
         (
-            "Invalidate the selected order's evidence when the customer corrects or disputes "
-            "its details. Use set_order to change the order ID and propose_action to revise "
-            "a cancellation reason for confirmation."
+            "Use when the customer disputes the accuracy of retrieved information about "
+            "the currently selected order. If the customer identifies a different order "
+            "to cancel, use set_order instead."
         ),
     ),
     "withdraw_request": (
@@ -216,8 +238,6 @@ _READ_NAMES = {
     }.items()
 }
 
-MODEL = "gpt-4.1-mini"
-
 
 @dataclass(frozen=True)
 class ModelInput:
@@ -225,6 +245,7 @@ class ModelInput:
     messages: list[dict[str, str]]
     tools: list[dict]
     feedback: dict[str, str] | None = None
+    independent_confirmation: bool = False
 
 
 def _strict_parameters(schema: dict) -> None:
@@ -272,12 +293,32 @@ def proposal_reply_function() -> dict:
     }
 
 
+def confirmation_route_function() -> dict:
+    parameters = ConfirmationRoute.model_json_schema()
+    del parameters["properties"]["decision_type"]
+    _strict_parameters(parameters)
+    return {
+        "type": "function",
+        "function": {
+            "name": "interpret_confirmation",
+            "strict": True,
+            "description": (
+                "Submit the latest customer reply to the exact outstanding proposal for "
+                "independent interpretation by Python and Jev. Supply the original proposal "
+                "and reply indices. Do not classify the reply or authorize the transaction."
+            ),
+            "parameters": parameters,
+        },
+    }
+
+
 def provider_functions(
     stage: Stage,
     reads: list[dict],
     *,
     hidden: frozenset[str] = frozenset(),
     choices: dict[str, dict[str, tuple[str, ...]]] | None = None,
+    intent_handling: IntentHandling = "intent-legacy",
 ) -> list[dict]:
     """Combine authorized upstream schemas and local decisions without binding handlers."""
     if stage not in _INTERNAL:
@@ -292,7 +333,11 @@ def provider_functions(
         models.update(dict.fromkeys(_OBJECTIVE_FUNCTIONS, model))
     for name, model in models.items():
         restrictions = (choices or {}).get(name, {})
-        if name in hidden or any(not options for options in restrictions.values()):
+        if (
+            name in hidden
+            or (name == "change_intent" and intent_handling != "intent-split")
+            or any(not options for options in restrictions.values())
+        ):
             continue
         parameters = model.model_json_schema()
         del parameters["properties"]["decision_type"]
@@ -311,6 +356,17 @@ def provider_functions(
                 if argument is not None
                 else {}
             )
+            if name == "set_intent" and intent_handling == "intent-split":
+                description = (
+                    "Establish the customer's initial objective. Select `cancel` when the "
+                    "customer wants to cancel an order, or `unsupported` when their objective "
+                    "falls outside the supported workflow."
+                )
+            if name == "change_intent":
+                parameters["properties"]["intent"]["description"] = (
+                    "The customer's new objective. Select `unsupported` when the customer "
+                    "switches to a request outside the supported workflow."
+                )
         else:
             description = _INTERNAL_DESCRIPTIONS[name]
         for field, options in restrictions.items():
@@ -379,7 +435,19 @@ def parse_response(context: ModelInput, response: litellm.ModelResponse) -> Deci
         if arguments.keys() != ({argument} if argument is not None else set()):
             raise OutputRejected("tool_arguments")
         return UpdateObjective.model_validate(
-            {"decision_type": "update_objective", "change": name, **arguments}
+            {
+                "decision_type": "update_objective",
+                "change": _OBJECTIVE_CHANGES.get(name, name),
+                **arguments,
+            }
+        )
+    if name == "interpret_confirmation" and context.independent_confirmation:
+        if context.stage != "investigate":
+            raise OutputRejected("unadvertised_tool")
+        if arguments.keys() != {"proposal_index", "reply_index"}:
+            raise OutputRejected("tool_arguments")
+        return ConfirmationRoute.model_validate(
+            {"decision_type": "route_confirmation", **arguments}
         )
     if name == "interpret_proposal_reply" and context.stage == "investigate":
         model = InterpretProposalReply
@@ -467,24 +535,25 @@ def infer(context: ModelInput) -> tuple[Decision | None, InferenceRecord]:
     """One bounded attempt. The orchestrator owns retries and state changes."""
     if context.stage not in _INTERNAL or not context.tools:
         raise ValueError("No functions available for inference")
+    model = model_name()
     start = perf_counter()
     try:
         response = litellm.completion(
-            model=MODEL,
+            model=model,
             messages=context.messages,
-            temperature=0,
             tools=context.tools,
             tool_choice="required",
             parallel_tool_calls=False,
-            max_tokens=512,
+            max_completion_tokens=512,
             timeout=30,
             num_retries=0,
             caching=False,
+            **chat_options(model),
         )
     except APIError:
         return None, InferenceRecord(
             stage=context.stage,
-            model=MODEL,
+            model=model,
             latency_seconds=perf_counter() - start,
             error="provider_error",
         )
@@ -508,7 +577,7 @@ def infer(context: ModelInput) -> tuple[Decision | None, InferenceRecord]:
     cost = None
     if usage:
         try:
-            cost = litellm.completion_cost(completion_response=response)
+            cost = litellm.completion_cost(model=model, completion_response=response)
         except (APIError, KeyError, TypeError, ValueError):
             # A missing price must not invalidate an otherwise usable decision.
             cost = None
@@ -521,7 +590,7 @@ def infer(context: ModelInput) -> tuple[Decision | None, InferenceRecord]:
             normalized["change"] = decision.change
     return decision, InferenceRecord(
         stage=context.stage,
-        model=MODEL,
+        model=model,
         latency_seconds=elapsed,
         prompt_tokens=usage.get("prompt_tokens") if usage else None,
         completion_tokens=usage.get("completion_tokens") if usage else None,

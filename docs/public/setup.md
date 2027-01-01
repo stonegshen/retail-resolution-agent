@@ -37,7 +37,7 @@ uv run --offline --locked ruff format --check src scripts tests
 uv run --locked --env-file .env python scripts/run_cancellation.py
 ```
 
-The [runner](../../scripts/run_cancellation.py) uses one local retail fixture, GPT-4.1 mini for the custom agent and customer simulator, and runner seed 300. The evaluator checks the requested action and simulated database state. Reward and guard outcomes appear in `summary.json`. The runner writes raw messages, tool results, and workflow diagnostics to a new Git-ignored directory under `traces/`. The seed selects a repeatable benchmark configuration. Model outputs can still vary.
+The [runner](../../scripts/run_cancellation.py) uses one local retail fixture and runner seed 300. The custom agent and customer simulator default to GPT-6 Luna with reasoning disabled. Set `RETAIL_MODEL` in `.env` to override the shared model, or pass `--reference` to select τ²-bench's built-in `llm_agent` for the same fixture. Both modes make paid model calls. The evaluator checks the requested action and simulated database state. Reward and guard outcomes appear in `summary.json`. The runner writes raw messages, tool results, and workflow diagnostics to a new Git-ignored directory under `traces/`. The seed selects a repeatable benchmark configuration. Model outputs can still vary.
 
 ## Attribution
 

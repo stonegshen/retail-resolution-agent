@@ -1,6 +1,7 @@
 """Retail tool permissions, τ-bench message formatting and private result parsing."""
 
 import re
+from copy import deepcopy
 from typing import Literal
 from uuid import uuid4
 
@@ -29,6 +30,7 @@ from .state import (
 )
 from .validation import (
     has_read_evidence,
+    model_order_read_targets,
     model_read_relevant,
     validate_cancellation,
     validate_read_arguments,
@@ -78,9 +80,19 @@ def get_permitted_tools(
     state: WorkflowState, caller: Caller, tools: list[Tool]
 ) -> list[dict]:
     """Return only native schemas, never the bound environment functions."""
-    return [
-        tool.openai_schema for tool in tools if _available(state, caller, tool.name)
-    ]
+    schemas = []
+    for tool in tools:
+        if not _available(state, caller, tool.name):
+            continue
+        schema = tool.openai_schema
+        if caller == "llm" and tool.name == "get_order_details" and state.order_details:
+            # Without a selected target, another authorized order can still need a read.
+            schema = deepcopy(schema)
+            schema["function"]["parameters"]["properties"]["order_id"]["enum"] = list(
+                model_order_read_targets(state)
+            )
+        schemas.append(schema)
+    return schemas
 
 
 def prepare_read(
@@ -89,6 +101,12 @@ def prepare_read(
     """Recheck permissions and the installed parameter schema at emission."""
     if not isinstance(call, ReadCall) or not _available(state, caller, call.name):
         raise ValueError("Read is unavailable")
+    if (
+        caller == "llm"
+        and isinstance(call, OrderLookup)
+        and call.order_id not in model_order_read_targets(state)
+    ):
+        raise ValueError("Order read is redundant or outside authorized scope")
     prepared = _format_call(call, tools, read_caller=caller)
     validate_read_arguments(state, call)
     return prepared

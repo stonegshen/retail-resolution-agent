@@ -130,7 +130,7 @@ def test_schema_exposure_and_emission_check_stage_and_caller(
             investigating,
             "investigate",
             "llm",
-            [ORDER, PRODUCT, ITEM],
+            [PRODUCT, ITEM],
             {USER.name, ORDER.name},
         ),
         (
@@ -138,7 +138,7 @@ def test_schema_exposure_and_emission_check_stage_and_caller(
             "investigate",
             "python",
             [USER, ORDER],
-            {ORDER.name, PRODUCT.name, ITEM.name},
+            {PRODUCT.name, ITEM.name},
         ),
         (investigating, "validate", "python", [USER, ORDER, PRODUCT, ITEM], set()),
     ]:
@@ -164,7 +164,7 @@ def test_verify_stage_only_for_affected_uncertain_order(investigating, tools):
         emitted=WRITE.model_copy(update={"before": state.order_details}),
         outcome="uncertain",
     )
-    state.order_details = None
+    assert state.order_verified
     assert not names(state, "llm", tools)
     assert names(state, "python", tools) == {ORDER.name}
     with pytest.raises(ValueError):
@@ -380,6 +380,7 @@ def test_identity_correction_retires_pending_lookup_and_old_identifiers(
 
 
 def test_changing_order_back_does_not_revive_stale_request(investigating, tools):
+    investigating.order_details = None
     _, state = emit_read(investigating, ORDER, "llm", tools)
     change(state, "set_order", order_id="#B")
     change(state, "set_order", order_id="#A")
@@ -433,6 +434,8 @@ def test_mismatched_records_stay_private(investigating, tools, env, call, overri
         ITEM: next(iter(product.variants.values())),
     }[call]
     data = source.model_dump() | {"user_id": USER.user_id, "order_id": "#A"} | overrides
+    if call == ORDER:
+        investigating.order_details = None
     _, state = emit_read(
         investigating, call, "python" if call == USER else "llm", tools
     )
@@ -603,3 +606,75 @@ def test_result_is_processed_at_budget_limit_but_no_new_call(identifying, tools)
     assert state.authenticated and state.pending_tool_call is None
     with pytest.raises(ValueError):
         emit_read(state, USER, "python", tools)
+
+
+def test_order_retrieval_returns_after_same_order_evidence_is_invalidated(
+    investigating, tools
+):
+    state = investigating
+    assert ORDER.name not in names(state, "llm", tools)
+    change(state, "correct_order")
+    assert state.target_order_id == ORDER.order_id and state.order_details is None
+    assert ORDER.name in names(state, "llm", tools)
+    reply, _ = emit_read(state, ORDER, "llm", tools)
+    assert reply.tool_calls[0].arguments == {"order_id": ORDER.order_id}
+
+
+def test_order_without_a_target_excludes_only_the_verified_order(investigating, tools):
+    state = investigating
+    state.target_order_id = None
+    schemas = {
+        s["function"]["name"]: s["function"]["parameters"]
+        for s in get_permitted_tools(state, "llm", tools)
+    }
+    assert schemas[ORDER.name]["properties"]["order_id"]["enum"] == ["#B"]
+    before = state.model_dump()
+    with pytest.raises(ValueError, match="redundant"):
+        emit_read(state, ORDER, "llm", tools)
+    assert state.model_dump() == before
+    with pytest.raises(ValueError):
+        emit_read(
+            state, ORDER.model_copy(update={"order_id": "#unowned"}), "llm", tools
+        )
+    reply, _ = emit_read(
+        state, ORDER.model_copy(update={"order_id": "#B"}), "llm", tools
+    )
+    assert reply.tool_calls[0].arguments == {"order_id": "#B"}
+
+
+def test_synthetic_redundant_read_leaves_verified_evidence_intact(
+    investigating, tools, env
+):
+    from retail_agent.llm import RequestTool
+
+    state = investigating
+    before = (state.order_details, state.customer_details, state.target_order_id)
+    redundant = RequestTool(decision_type="request_tool", call=ORDER)
+    clarification = Respond(decision_type="respond", kind="clarify")
+    record = InferenceRecord(stage="investigate", model="synthetic", latency_seconds=0)
+    with patch(
+        "retail_agent.orchestrator.infer",
+        side_effect=[(redundant, record), (clarification, record)],
+    ) as infer:
+        reply, _ = handle_message(
+            UserMessage.text("I still want to cancel this order."),
+            state,
+            tools=tools,
+            policy=env.get_policy(),
+        )
+    assert all(
+        ORDER.name not in {t["function"]["name"] for t in call.args[0].tools}
+        for call in infer.call_args_list
+    )
+    assert not reply.tool_calls
+    assert state.inferences[0].rejection == "request_tool_unavailable"
+    assert (
+        state.order_verified
+        and not state.pending_tool_call
+        and not state.tool_call_history
+    )
+    assert (
+        state.order_details,
+        state.customer_details,
+        state.target_order_id,
+    ) == before

@@ -68,7 +68,11 @@ def test_registration_preserves_conflicting_factory():
 
 def test_factory_discards_privileged_task(task):
     agent = create_agent(tools=[], domain_policy="Public policy", task=task)
-    assert vars(agent) == {"tools": [], "domain_policy": "Public policy"}
+    assert vars(agent) == {
+        "tools": [],
+        "domain_policy": "Public policy",
+        "intent_handling": "intent-legacy",
+    }
     reply, state = agent.generate_next_message(
         UserMessage.text("Please cancel my order."), agent.get_init_state()
     )

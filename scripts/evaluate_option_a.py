@@ -13,6 +13,7 @@ from tau2.data_model.message import AssistantMessage, UserMessage
 from tau2.domains.retail.environment import get_environment
 
 from retail_agent import llm, orchestrator
+from retail_agent.model import chat_options, model_name
 from retail_agent.state import (
     CancellationAction,
     CustomerDetails,
@@ -290,11 +291,12 @@ if __name__ == "__main__":
     directory = Path(mkdtemp(prefix="unified-specialized-", dir=root))
     print(directory, flush=True)
     env = get_environment()
+    model = model_name()
     metadata = {
         "contract": "unified-specialized",
         "utc": datetime.now(UTC).isoformat(),
-        "model": llm.MODEL,
-        "temperature": 0,
+        "model": model,
+        "sampling": chat_options(model),
         "versions": {k: version(k) for k in ("tau2", "openai", "litellm", "pydantic")},
         "schemas": {
             s: fingerprint(llm.provider_functions(s, []))

@@ -472,6 +472,7 @@ def test_transient_read_retry_preserves_caller_and_arguments(agent, presented):
     from retail_agent.state import OrderLookup
 
     call = OrderLookup(name="get_order_details", order_id="#A")
+    presented.order_details = None
     first, _ = emit_read(presented, call, "llm", agent.tools)
     retry = observe(agent, presented, "Error: Timeout", error=True)
     assert retry.tool_calls[0].arguments == first.tool_calls[0].arguments

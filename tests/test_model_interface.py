@@ -1,17 +1,22 @@
 """Exercise the stage contract and installed provider stack without external calls."""
 
 import json
+from pathlib import Path
+from runpy import run_path
 from unittest.mock import patch
 
 import httpx
 import litellm
 import pytest
 from jsonschema import Draft202012Validator
+from tau2.agent.llm_agent import LLMAgent
 from tau2.data_model.message import AssistantMessage, ToolMessage, UserMessage
 from tau2.domains.retail.environment import get_environment
+from tau2.user.user_simulator import UserSimulator
 
 from retail_agent.context import build_context
 from retail_agent.llm import ProposeAction, RequestTool, Respond, parse_response
+from retail_agent.model import DEFAULT_MODEL, chat_options, model_name
 from retail_agent.orchestrator import render_confirmation, request_decision
 from retail_agent.state import (
     CancellationAction,
@@ -41,6 +46,71 @@ CALL = {
     "id": "provider-id",
     "function": {"name": LOOKUP, "arguments": json.dumps({"email": EMAIL})},
 }
+
+
+def test_benchmark_customer_and_reference_requests(monkeypatch):
+    monkeypatch.delenv("RETAIL_MODEL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    runner = run_path(str(Path(__file__).parents[1] / "scripts/run_cancellation.py"))
+    config = runner["run_config"](reference=True)
+    assert config.agent == "llm_agent"
+    assert runner["run_config"]().agent == "retail_resolution_agent"
+    requests = []
+
+    def send(client, request, **kwargs):
+        assert request.url.host == "api.openai.com"
+        assert request.url.path == "/v1/chat/completions"
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": "offline",
+                "model": DEFAULT_MODEL,
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Hello."},
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    customer = UserSimulator(
+        instructions="Ask to cancel an order.",
+        llm=config.llm_user,
+        llm_args=config.llm_args_user,
+    )
+    reference = LLMAgent(
+        tools=get_environment().get_tools(),
+        domain_policy=POLICY,
+        llm=config.llm_agent,
+        llm_args=config.llm_args_agent,
+    )
+    customer_reply, _ = customer.generate_next_message(
+        AssistantMessage.text("How can I help?"), customer.get_init_state()
+    )
+    agent_reply, _ = reference.generate_next_message(
+        UserMessage.text("Please cancel my order."), reference.get_init_state()
+    )
+    assert len(requests) == 2
+    for body in requests:
+        assert body["model"] == DEFAULT_MODEL
+        assert body["reasoning_effort"] == "none" and body["temperature"] == 0
+        assert "allowed_openai_params" not in body
+    for reply in (customer_reply, agent_reply):
+        assert reply.usage == {"prompt_tokens": 100, "completion_tokens": 20}
+        assert reply.cost == pytest.approx(0.00002)
+
+
+def test_explicit_model_override_uses_its_compatible_options(monkeypatch):
+    monkeypatch.setenv("RETAIL_MODEL", " gpt-4.1-mini ")
+    assert model_name() == "gpt-4.1-mini"
+    assert chat_options(model_name()) == {"temperature": 0}
 
 
 @pytest.fixture(scope="module")
@@ -82,7 +152,7 @@ def investigating(identifying):
 
 def response(content=None, calls=None, finish=None, **kwargs):
     return litellm.ModelResponse(
-        model="gpt-4.1-mini",
+        model=DEFAULT_MODEL,
         choices=[
             {
                 "index": 0,
@@ -107,7 +177,7 @@ OBJECTIVE_FUNCTIONS = {
     "set_intent",
     "set_order",
     "identity_changed",
-    "correct_order",
+    "dispute_order_details",
     "withdraw_request",
 }
 IDENTIFY = {
@@ -115,6 +185,7 @@ IDENTIFY = {
     "request_information",
     "suggest_escalation",
 } | OBJECTIVE_FUNCTIONS
+NO_ORDER_EVIDENCE = IDENTIFY - {"set_order", "dispute_order_details"}
 INVESTIGATE = IDENTIFY | {"propose_action", "interpret_confirmation"}
 
 
@@ -143,14 +214,14 @@ def test_identify_filters_and_preserves_history(identifying, tools):
         {"index": 1, "role": "user", "text": EMAIL},
     ]
     assert data(context)["read_error"] == "read_failed"
-    assert names(context) == IDENTIFY | {LOOKUP}
+    assert names(context) == NO_ORDER_EVIDENCE | {LOOKUP}
 
 
 def test_identity_boundary_drops_previous_turns_without_renumbering(identifying, tools):
     identifying.identity_history_start = 2
     identifying.conversation_history.append(UserMessage.text("Different account"))
     context = build_context(identifying, POLICY, tools)
-    assert EMAIL not in repr(context) and names(context) == IDENTIFY
+    assert EMAIL not in repr(context) and names(context) == NO_ORDER_EVIDENCE
     assert data(context)["conversation"][0]["index"] == 2
 
 
@@ -175,9 +246,15 @@ def test_investigation_shows_authorized_facts_and_presentation(investigating, to
         and data(context)["approval_reply_index"] == 3
     )
     assert names(context) == (
-        INVESTIGATE - {"request_information", "interpret_confirmation", "set_order"}
+        INVESTIGATE
+        - {
+            "request_information",
+            "interpret_confirmation",
+            "set_order",
+            "set_intent",
+            "dispute_order_details",
+        }
     ) | {
-        "get_order_details",
         "get_item_details",
     }
 
@@ -425,7 +502,7 @@ def test_invalid_output_is_bounded(identifying, tools, limit, attempts):
         ("set_intent", {"intent": "cancel"}),
         ("set_order", {"order_id": "#A"}),
         ("identity_changed", {}),
-        ("correct_order", {}),
+        ("dispute_order_details", {}),
         ("withdraw_request", {}),
         ("propose_action", {"action": CANCEL.model_dump()}),
         (
@@ -439,7 +516,7 @@ def test_invalid_output_is_bounded(identifying, tools, limit, attempts):
 def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
     """Serialize native functions through both installed clients without network access."""
     # The investigating fixture builds on identifying. Start from an independent state.
-    if name in IDENTIFY or name.startswith("find_"):
+    if name in IDENTIFY - {"dispute_order_details"} or name.startswith("find_"):
         text = {
             "find_user_id_by_name_zip": "Alex Lee 01234",
             "request_information": "How do I verify my identity?",
@@ -453,6 +530,8 @@ def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
         state.order_details = state.order_details.model_copy(
             update={"product_ids": ("prod",)}
         )
+    if name == "get_order_details":
+        state.order_details = None
     if name == "interpret_confirmation":
         state.proposed_action = CANCEL
         question = render_confirmation(CANCEL)
@@ -469,8 +548,11 @@ def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
         )
     initial = state.model_dump()
     upstream = json.dumps([t.openai_schema for t in tools], sort_keys=True)
-    expected_tools = build_context(state, POLICY, tools).tools
+    expected_tools = build_context(
+        state, POLICY, tools, first_customer_decision=True
+    ).tools
     monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    monkeypatch.delenv("RETAIL_MODEL", raising=False)
     requests = []
 
     def send(client, request, **kwargs):
@@ -488,7 +570,7 @@ def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
             request=request,
             json={
                 "id": "offline",
-                "model": "gpt-4.1-mini",
+                "model": f"{DEFAULT_MODEL}-test-snapshot",
                 "object": "chat.completion",
                 "created": 1,
                 "choices": [
@@ -502,16 +584,20 @@ def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
                     "prompt_tokens": 100,
                     "completion_tokens": 20,
                     "total_tokens": 120,
+                    "prompt_tokens_details": {"cached_tokens": 60},
                 },
             },
         )
 
     monkeypatch.setattr(httpx.Client, "send", send)
-    decision = request_decision(state, POLICY, tools)
+    decision = request_decision(state, POLICY, tools, first_customer_decision=True)
     (body,) = requests
     assert body["parallel_tool_calls"] is False and body["tool_choice"] == "required"
     assert "response_format" not in body
-    assert body["temperature"] == 0 and body["max_tokens"] == 512
+    assert body["model"] == DEFAULT_MODEL
+    assert body["temperature"] == 0 and body["max_completion_tokens"] == 512
+    assert body["reasoning_effort"] == "none" and "max_tokens" not in body
+    assert "allowed_openai_params" not in body
     assert body["tools"] == expected_tools
     assert json.dumps([t.openai_schema for t in tools], sort_keys=True) == upstream
     schemas = {
@@ -533,8 +619,9 @@ def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
         if function["name"] in INVESTIGATE:
             assert function["description"].strip()
     Draft202012Validator(schemas[name]).validate(args)
+    change = "correct_order" if name == "dispute_order_details" else name
     payload = (
-        {"decision_type": "update_objective", "change": name, **args}
+        {"decision_type": "update_objective", "change": change, **args}
         if name in OBJECTIVE_FUNCTIONS
         else {"decision_type": name, **args}
         if name in INVESTIGATE
@@ -551,7 +638,8 @@ def test_mock_http_round_trip(investigating, tools, monkeypatch, name, args):
         and record.completion_tokens == 20
         and record.latency_seconds >= 0
     )
-    assert record.cost_usd is not None and record.cost_usd > 0
+    assert record.model == DEFAULT_MODEL
+    assert record.cost_usd == pytest.approx(0.0000146)
     assert not state.tool_call_history and state.pending_tool_call is None
 
 
@@ -582,7 +670,7 @@ def test_internal_only_provider_request_and_sanitized_error(identifying, monkeyp
     assert request_decision(identifying, POLICY, []) is None
     (body,) = requests
     assert "response_format" not in body and body["tool_choice"] == "required"
-    assert {t["function"]["name"] for t in body["tools"]} == IDENTIFY - {
+    assert {t["function"]["name"] for t in body["tools"]} == NO_ORDER_EVIDENCE - {
         "request_information"
     }
     assert identifying.last_error.code == "provider_error"
@@ -625,7 +713,7 @@ def check_strict(tool):
 @pytest.mark.parametrize(
     ("stage", "variants"),
     [
-        ("identify", IDENTIFY),
+        ("identify", NO_ORDER_EVIDENCE),
         ("investigate", INVESTIGATE - {"interpret_confirmation", "set_order"}),
         ("execute_and_verify", {"respond"}),
     ],
@@ -646,7 +734,10 @@ def test_strict_provider_schema_per_stage(investigating, tools, stage, variants)
     with patch(
         "retail_agent.llm.litellm.completion", return_value=response(calls=[ACK])
     ) as model:
-        assert isinstance(request_decision(state, POLICY, tools), Respond)
+        assert isinstance(
+            request_decision(state, POLICY, tools, first_customer_decision=True),
+            Respond,
+        )
     assert "response_format" not in model.call_args.kwargs
     functions = model.call_args.kwargs["tools"]
     assert {
@@ -832,10 +923,12 @@ def test_provider_history_after_internal_decision_contains_no_orphan_calls(
     )
 
 
-def schemas(state, tools):
+def schemas(state, tools, *, first_customer_decision=False):
     return {
         t["function"]["name"]: t["function"]["parameters"]
-        for t in build_context(state, POLICY, tools).tools
+        for t in build_context(
+            state, POLICY, tools, first_customer_decision=first_customer_decision
+        ).tools
     }
 
 
@@ -858,8 +951,8 @@ def test_bound_confirmation_changes_only_three_descriptions(investigating, tools
     state.conversation_history.append(UserMessage.text("Yes, please go ahead."))
     before = state.model_dump()
     with patch("retail_agent.context._CONFIRMATION_DESCRIPTIONS", {}):
-        baseline = build_context(state, POLICY, tools)
-    current = build_context(state, POLICY, tools)
+        baseline = build_context(state, POLICY, tools, first_customer_decision=True)
+    current = build_context(state, POLICY, tools, first_customer_decision=True)
     assert state.model_dump() == before and current.messages == baseline.messages
     assert current.stage == baseline.stage and current.feedback == baseline.feedback
     assert len(current.tools) == len(baseline.tools)
@@ -875,15 +968,18 @@ def test_bound_confirmation_changes_only_three_descriptions(investigating, tools
             assert new_description.startswith(old_description + " ")
             changed.add(new["function"]["name"])
     assert changed == {"interpret_confirmation", "propose_action", "respond"}
+    assert "set_order" not in names(current)
     assert {
-        "set_order",
         "set_intent",
         "identity_changed",
-        "correct_order",
+        "dispute_order_details",
         "withdraw_request",
     } <= names(current)
     with patch("retail_agent.context._CONFIRMATION_DESCRIPTIONS", {}):
-        assert build_context(state, POLICY, tools) == baseline
+        assert (
+            build_context(state, POLICY, tools, first_customer_decision=True)
+            == baseline
+        )
 
 
 @pytest.mark.parametrize(
@@ -960,7 +1056,7 @@ def test_confirmation_masks_redundant_choices_and_preserves_corrections(
     )
 
     state.conversation_history.append(UserMessage.text("Actually, I made a mistake."))
-    current = schemas(state, tools)
+    current = schemas(state, tools, first_customer_decision=True)
     assert current["respond"]["properties"]["kind"]["enum"] == ["clarify"]
     assert (
         "withdrawn"
@@ -970,7 +1066,7 @@ def test_confirmation_masks_redundant_choices_and_preserves_corrections(
         "interpret_confirmation",
         "withdraw_request",
         "set_intent",
-        "correct_order",
+        "dispute_order_details",
         "identity_changed",
         "respond",
         "suggest_escalation",
@@ -983,7 +1079,7 @@ def test_confirmation_masks_redundant_choices_and_preserves_corrections(
     assert not validator.is_valid({"action": CANCEL.model_dump()})
     revised = CANCEL.model_copy(update={"reason": "ordered by mistake"})
     validator.validate({"action": revised.model_dump()})
-    for change in ("correct_order", "withdraw_request"):
+    for change in ("dispute_order_details", "withdraw_request"):
         Draft202012Validator(current[change]).validate({})
     apply_objective_change(
         state, UpdateObjective(decision_type="update_objective", change="correct_order")
@@ -1092,13 +1188,17 @@ def test_withdrawal_remains_available_during_confirmation(investigating, tools):
         ("set_order", {"change": "set_order", "order_id": "#B"}),
         ("withdraw_request", {"intent": None, "order_id": None}),
         ("identity_changed", {"email": EMAIL}),
-        ("correct_order", {"order_id": "#A"}),
+        ("dispute_order_details", {"order_id": "#A"}),
     ],
 )
 def test_objective_schemas_reject_incompatible_arguments(
-    identifying, tools, name, args
+    investigating, tools, name, args
 ):
-    context = build_context(identifying, POLICY, tools)
+    investigating.customer_details = investigating.customer_details.model_copy(
+        update={"order_ids": ("#A", "#B")}
+    )
+    investigating.conversation_history.append(UserMessage.text("Cancel #B."))
+    context = build_context(investigating, POLICY, tools, first_customer_decision=True)
     schema = next(
         t["function"]["parameters"]
         for t in context.tools
@@ -1117,14 +1217,14 @@ def test_objective_mask_preserves_alternatives_and_withdrawal(investigating, too
     )
     present_for_mask_test(state)
     state.conversation_history.append(UserMessage.text("Actually, use #B."))
-    current = schemas(state, tools)
+    current = schemas(state, tools, first_customer_decision=True)
     assert current["set_order"]["properties"]["order_id"]["enum"] == ["#B"]
     assert current["set_intent"]["properties"]["intent"]["enum"] == ["unsupported"]
     assert {
         "interpret_confirmation",
         "withdraw_request",
         "identity_changed",
-        "correct_order",
+        "dispute_order_details",
     } <= current.keys()
     assert current["withdraw_request"]["properties"] == {}
     assert "update_objective" not in current
@@ -1133,9 +1233,8 @@ def test_objective_mask_preserves_alternatives_and_withdrawal(investigating, too
 @pytest.mark.parametrize(
     ("name", "args", "error"),
     [
-        ("set_intent", {"intent": "cancel"}, "invalid_decision"),
-        ("set_order", {"order_id": "#A"}, "invalid_decision"),
-        ("set_order", {"order_id": "#FOREIGN"}, "invalid_decision"),
+        ("set_order", {"order_id": "#A"}, "objective_already_recorded"),
+        ("set_order", {"order_id": "#FOREIGN"}, "unauthorized_order_reference"),
     ],
 )
 def test_objective_updates_rechecked_after_provider_parse(
@@ -1149,13 +1248,19 @@ def test_objective_updates_rechecked_after_provider_parse(
     )
     with patch(
         "retail_agent.llm.litellm.completion",
-        return_value=response(calls=[function_call(name, **args)]),
+        side_effect=[
+            response(calls=[function_call(name, **args)]),
+            response(calls=[ACK]),
+        ],
     ):
         reply, state = handle_message(
-            UserMessage.text("Update my request."), state, policy=POLICY, tools=tools
+            UserMessage.text("Keep #A and cancel #B."),
+            state,
+            policy=POLICY,
+            tools=tools,
         )
     assert (
-        state.last_error.code == error
+        state.inferences[0].rejection == error
         and state.target_order_id == "#A"
         and state.intent == "cancel"
     )
@@ -1183,3 +1288,101 @@ def test_rejecting_proposal_leaves_objective_open(investigating, tools):
         )
     assert state.status == "active" and state.target_order_id == "#A"
     assert state.confirmed_action is None and not reply.tool_calls
+
+
+@pytest.mark.parametrize(
+    ("handling", "intent", "fresh", "function", "values"),
+    [
+        ("intent-legacy", None, False, "set_intent", ["cancel", "unsupported"]),
+        ("intent-legacy", "cancel", True, "set_intent", ["unsupported"]),
+        ("intent-split", None, False, "set_intent", ["cancel", "unsupported"]),
+        ("intent-split", "cancel", True, "change_intent", ["unsupported"]),
+        ("intent-split", "unsupported", True, "change_intent", ["cancel"]),
+        ("intent-split", "cancel", False, None, []),
+        ("intent-split", "unsupported", False, None, []),
+    ],
+)
+def test_intent_handling_menu(
+    investigating, tools, handling, intent, fresh, function, values
+):
+    investigating.intent = intent
+    context = build_context(
+        investigating,
+        POLICY,
+        tools,
+        intent_handling=handling,
+        first_customer_decision=fresh,
+    )
+    offered = {t["function"]["name"]: t for t in context.tools}
+    candidates = {"set_intent", "change_intent"}
+    assert candidates & offered.keys() == ({function} if function else set())
+    if function is None:
+        return
+    definition = offered[function]
+    check_strict(definition)
+    schema = definition["function"]["parameters"]["properties"]["intent"]
+    assert schema["enum"] == values
+    if function == "change_intent":
+        assert schema["description"] == (
+            "The customer's new objective. Select `unsupported` when the customer "
+            "switches to a request outside the supported workflow."
+        )
+    elif handling == "intent-split":
+        assert definition["function"]["description"].startswith(
+            "Establish the customer's initial objective."
+        )
+    else:
+        assert definition["function"]["description"].startswith("Establish or replace")
+    normalized = parse_response(
+        context, response(calls=[function_call(function, intent=values[0])])
+    )
+    assert normalized.change == "set_intent" and normalized.intent == values[0]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Cancel my order.", []),
+        ("Cancel #PRIVATE.", []),
+        ("Cancel 00123.", ["#00123"]),
+        ("Cancel #00123.", ["#00123"]),
+        ("Cancel #00123 or #B, not #PRIVATE.", ["#B", "#00123"]),
+    ],
+)
+def test_order_mask_retains_customer_evidence_through_authentication(
+    identifying, tools, text, expected
+):
+    state = identifying
+    state.conversation_history.insert(0, UserMessage.text(text))
+    before = schemas(state, tools)
+    assert ("set_order" in before) == (text != "Cancel my order.")
+    assert "dispute_order_details" not in before
+    state.stage = "investigate"
+    state.intent = "cancel"
+    state.identity = IdentityEvidence(call_id="lookup", customer_id="user")
+    state.customer_details = CustomerDetails(
+        call_id="profile", customer_id="user", order_ids=("#B", "#123", "#00123")
+    )
+    current = schemas(state, tools)
+    assert "order_id" in current["request_information"]["properties"]["field"]["enum"]
+    assert "dispute_order_details" not in current
+    if expected:
+        assert current["set_order"]["properties"]["order_id"]["enum"] == expected
+    else:
+        assert "set_order" not in current
+
+
+def test_order_masks_after_retrieval_and_invalidation(investigating, tools):
+    state = investigating
+    state.conversation_history.append(
+        UserMessage.text("The contents of #A look wrong.")
+    )
+    assert "dispute_order_details" not in schemas(state, tools)
+    fresh = schemas(state, tools, first_customer_decision=True)
+    assert "dispute_order_details" in fresh and "set_order" not in fresh
+    assert "correct_order" not in fresh
+    state.order_details = None
+    for first in (False, True):
+        current = schemas(state, tools, first_customer_decision=first)
+        assert "dispute_order_details" not in current
+        assert "get_order_details" in current

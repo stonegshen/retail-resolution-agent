@@ -1,10 +1,12 @@
 """Run the cancellation agent with mocked model replies and offline retail tools."""
 
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import httpx
 import litellm
 import pytest
+from pydantic import SecretStr
 from tau2.data_model.message import AssistantMessage, ToolMessage, UserMessage
 from tau2.data_model.simulation import TerminationReason
 from tau2.data_model.tasks import Task, UserScenario
@@ -17,16 +19,38 @@ from tau2.user.user_simulator_base import STOP, HalfDuplexUser, UserState
 from retail_agent.agent import (
     AGENT_NAME,
     ExperimentalConfirmationAgent,
+    ExperimentalJevConfirmationAgent,
     RetailAgent,
     register_agent,
 )
+from retail_agent.confirmation_d import (
+    AuthorizationEvidence,
+    AuthorizationVerification,
+    Classification,
+    ClassificationExchange,
+    ConfidenceRegions,
+    ConfirmationClassifier,
+    RoutingSignals,
+    RoutingThresholds,
+)
+from retail_agent.confirmation_d import classify as classify_jev
 from retail_agent.context import build_context
+from retail_agent.jev import (
+    ConsentEvaluation,
+    JevExchange,
+    JevSettings,
+    JevVerification,
+    NoulEvidence,
+    VerificationIssue,
+)
 from retail_agent.llm import InterpretConfirmation
-from retail_agent.orchestrator import apply_confirmation
+from retail_agent.model import DEFAULT_MODEL
+from retail_agent.orchestrator import apply_confirmation, replace_proposal
 from retail_agent.state import (
     CancellationAction,
     CustomerDetails,
     IdentityEvidence,
+    InferenceRecord,
     OrderDetails,
     Payment,
     WorkflowState,
@@ -40,7 +64,7 @@ ACTION = CancellationAction(
 
 def model_reply(*, content=None, calls=None):
     return litellm.ModelResponse(
-        model="gpt-4.1-mini",
+        model=DEFAULT_MODEL,
         usage={"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
         choices=[
             {
@@ -155,15 +179,18 @@ def turn(agent, state, text, *responses):
 
 
 @pytest.mark.parametrize(
-    ("email", "method", "timeout"),
+    ("email", "method", "timeout", "use_d"),
     [
-        (True, "gift_card", False),
-        (False, "credit_card", False),
-        (True, "paypal", False),
-        (True, "gift_card", True),
+        (True, "gift_card", False, False),
+        (False, "credit_card", False, False),
+        (True, "paypal", False, False),
+        (True, "gift_card", True, False),
+        (True, "gift_card", False, True),
     ],
 )
-def test_registered_conversation_executes_one_verified_write(email, method, timeout):
+def test_registered_conversation_executes_one_verified_write(
+    email, method, timeout, use_d
+):
     env = get_environment()
     before = env.get_db_hash()
     order = next(
@@ -221,7 +248,7 @@ def test_registered_conversation_executes_one_verified_write(email, method, time
             field="reason",
         ),
         propose(action),
-        interpret("approved", 6),
+        route_reply(6) if use_d else interpret("approved", 6),
     ]
     real_dispatch = env.get_response
 
@@ -240,10 +267,22 @@ def test_registered_conversation_executes_one_verified_write(email, method, time
         patch("retail_agent.llm.litellm.completion", side_effect=script) as model,
         patch.object(env, "get_response", side_effect=simulate_transport) as dispatch,
     ):
-        register_agent()
+        if use_d:
+            verifier = Mock(return_value=classification(q1=0.99))
+            regions = ConfidenceRegions(low=0.2, high=0.8)
+            agent = ExperimentalJevConfirmationAgent(
+                tools=env.get_tools(),
+                domain_policy=env.get_policy(),
+                classifier=ConfirmationClassifier(
+                    verifier, RoutingThresholds(q7=regions, q8=regions, q9=regions)
+                ),
+            )
+        else:
+            register_agent()
+            agent = build_agent(AGENT_NAME, env, task=task)
         runner = Orchestrator(
             domain="retail",
-            agent=build_agent(AGENT_NAME, env, task=task),
+            agent=agent,
             user=Customer(),
             environment=env,
             task=task,
@@ -251,6 +290,8 @@ def test_registered_conversation_executes_one_verified_write(email, method, time
             validate_communication=True,
         )
         simulation = runner.run()
+    if use_d:
+        verifier.assert_called_once()
     state = runner.agent_state
     assert simulation.termination_reason == TerminationReason.USER_STOP
     assert [call.args[0].name for call in dispatch.call_args_list] == [
@@ -318,6 +359,98 @@ def test_ambiguous_then_approved_requires_new_pair(agent, owned):
     reply = turn(agent, owned, "Actually stop")
     assert reply.tool_calls is None and owned.pending_tool_call == dispatched
     assert "unable to confirm" in reply.content
+
+
+def test_jev_veto_requires_a_fresh_bound_reply(agent, owned):
+    question = turn(agent, owned, "I ordered by mistake", propose())
+    verifier = Mock(
+        side_effect=[
+            ConsentEvaluation(
+                passed=False,
+                blockers=("outstanding_prerequisite",),
+                technical_failure=False,
+            ),
+            ConsentEvaluation(passed=True, blockers=(), technical_failure=False),
+        ]
+    )
+    agent.consent_verifier = verifier
+    reply_text = "Yes, but first tell me when the refund will arrive."
+    fresh = turn(agent, owned, reply_text, interpret("approved"))
+    verifier.assert_called_once()
+    payload = verifier.call_args.args[0]
+    assert payload.customer_reply == reply_text
+    assert payload.confirmation_question == question.content == fresh.content
+    assert payload.proposed_transaction.order_id == ACTION.order_id
+    assert owned.presentation.proposal_index == 4
+    assert (
+        owned.confirmed_action
+        is owned.validation_result
+        is owned.pending_tool_call
+        is None
+    )
+    assert not owned.validation_history
+
+    approved = turn(agent, owned, "Yes, please proceed.", interpret("approved", 4))
+    assert len(approved.tool_calls) == 1 and verifier.call_count == 2
+    assert approved.tool_calls[0].name == ACTION.name
+    pending = owned.pending_tool_call
+    turn(agent, owned, "Yes, please proceed again.")
+    assert owned.pending_tool_call == pending and verifier.call_count == 2
+
+
+@pytest.mark.parametrize("outcome", ["technical", "exception", "invalid_pass"])
+def test_jev_unavailable_or_invalid_verdict_fails_closed(agent, owned, outcome):
+    turn(agent, owned, "Ordered by mistake.", propose())
+    verdict = ConsentEvaluation(
+        passed=outcome == "invalid_pass",
+        blockers=(),
+        technical_failure=True,
+    )
+    verifier = Mock(return_value=verdict)
+    if outcome == "exception":
+        verifier.side_effect = RuntimeError("PRIVATE")
+    agent.consent_verifier = verifier
+    reply = turn(agent, owned, "Yes.", interpret("approved"))
+    verifier.assert_called_once()
+    assert reply.content == owned.presentation.question
+    assert owned.presentation.proposal_index == 4
+    assert owned.confirmed_action is owned.pending_tool_call is None
+    assert not owned.validation_history
+
+
+@pytest.mark.parametrize(
+    "meaning", ["rejected", "withdrawn", "ambiguous", "stale", "budget"]
+)
+def test_jev_only_checks_bound_approval(agent, owned, meaning):
+    verifier = Mock(side_effect=AssertionError("Must not call Jev"))
+    agent.consent_verifier = verifier
+    turn(agent, owned, "Ordered by mistake.", propose())
+    if meaning == "stale":
+        stale = interpret("approved", 0)
+        turn(agent, owned, "Yes.", stale, stale)
+    elif meaning == "budget":
+        owned.step_count = owned.step_limit - 2
+        turn(agent, owned, "Yes.", interpret("approved"))
+        assert owned.termination_reason == "step_limit_reached"
+    else:
+        turn(agent, owned, "Please hold off.", interpret(meaning))
+    verifier.assert_not_called()
+    assert not owned.validation_history
+
+
+def test_jev_pass_does_not_bypass_python_write_validation(agent, owned):
+    turn(agent, owned, "Ordered by mistake.", propose())
+    owned.order_details = owned.order_details.model_copy(update={"payment_history": ()})
+    verifier = Mock(
+        return_value=ConsentEvaluation(
+            passed=True, blockers=(), technical_failure=False
+        )
+    )
+    agent.consent_verifier = verifier
+    reply = turn(agent, owned, "Yes.", interpret("approved"))
+    verifier.assert_called_once()
+    assert not reply.tool_calls and "safely" in reply.content
+    assert owned.pending_tool_call is None and not owned.validation_history
 
 
 @pytest.mark.parametrize("answer", ["withdrawn", "rejected"])
@@ -576,14 +709,15 @@ def test_model_format_failure_stops_safely(agent, owned):
     assert not owned.tool_call_history and owned.resolution == reply.content
 
 
-def test_internal_changes_cannot_loop_forever(agent, owned):
+def test_repeated_order_invalidation_is_rejected(agent, owned):
     turn(
         agent,
         owned,
         "The order details still look wrong.",
-        *[update("correct_order") for _ in range(4)],
+        *[update("dispute_order_details") for _ in range(3)],
     )
-    assert owned.last_error.code == "decision_limit"
+    assert owned.order_details is None and owned.target_order_id == "#A"
+    assert owned.inferences[-1].rejection == "unadvertised_tool"
     assert owned.termination_reason == "failed" and not owned.pending_tool_call
 
 
@@ -755,8 +889,16 @@ def test_rendered_text_retains_structural_checks(owned, bad_text):
         check_customer_text(owned, bad_text)
 
 
-@pytest.mark.parametrize("invalid", [False, True])
-def test_checkpoint7_runner(tmp_path, invalid):
+@pytest.mark.parametrize(
+    ("invalid", "use_jev", "use_d"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
+def test_checkpoint7_runner(tmp_path, invalid, use_jev, use_d):
     from pathlib import Path
     from runpy import run_path
 
@@ -789,18 +931,59 @@ def test_checkpoint7_runner(tmp_path, invalid):
         update("set_order", order_id=action.order_id),
         decision("request_information", field="reason"),
         propose(action),
-        interpret("approved", 6),
+        route_reply(6) if use_d else interpret("approved", 6),
     ]
     if invalid:
         lookup.choices[0].message.content = "PRIVATE"
         script = [lookup] * 2
         turns = iter(["Cancel my order", customer.email, STOP])
+    settings = (
+        JevSettings(api_key=SecretStr("PRIVATE-KEY"), model="jev-1.16.0")
+        if use_jev or use_d
+        else None
+    )
+    verification = JevExchange(
+        JevVerification(
+            evidence=NoulEvidence(q1=0.97, q2=0.4, q3=0.4, q4=0.4),
+            latency_seconds=0.1,
+            model="jev-1.16.0",
+        )
+    )
     with (
         patch.dict(registry._agent_factories),
         patch.object(UserSimulator, "generate_next_message", customer_turn),
         patch("retail_agent.llm.litellm.completion", side_effect=script) as model,
+        patch("retail_agent.jev.verify", return_value=verification) as verifier,
+        patch(
+            "retail_agent.confirmation_d.classify",
+            return_value=ClassificationExchange(classification(q1=0.90)),
+        ) as routed_verifier,
     ):
-        summary = runner["run"](tmp_path)
+        summary = runner["run"](
+            tmp_path,
+            jev_settings=settings if use_jev else None,
+            configuration_d_settings=settings if use_d else None,
+            intent_handling="intent-split" if use_d else "intent-legacy",
+        )
+    assert routed_verifier.call_count == int(use_d)
+    if use_d:
+        assert summary["intent_handling"] == "intent-split"
+        outcome = summary["configuration_d"]
+        assert outcome["jev_calls"] == outcome["semantically_authorized"] == 1
+        assert len(outcome["write_call_ids"]) == 1
+        assert outcome["routing_thresholds"]["q7"] == {"low": 0.95, "high": 0.99}
+    assert verifier.call_count == int(use_jev)
+    if use_jev:
+        assert summary["consent_experiment"]["completed_checks"] == 1
+        assert summary["consent_experiment"]["passed"] == 1
+        trace = (tmp_path / "consent.jsonl").read_text()
+        assert all(
+            text not in trace
+            for text in ("PRIVATE-KEY", customer.email, action.order_id)
+        )
+    else:
+        assert not (tmp_path / "consent.jsonl").exists()
+    assert model.call_count == len(script)
     trace = (tmp_path / "workflow.jsonl").read_text()
     assert "PRIVATE" not in trace and customer.email not in trace
     assert action.order_id not in trace and task.id not in repr(model.call_args_list)
@@ -873,7 +1056,15 @@ def test_order_target_rejects_malformed_partial_unsupported_and_foreign_referenc
     bad = update("set_order", order_id=proposed)
     reply = turn(agent, owned, customer_text, bad, bad)
     assert owned.termination_reason == "failed"
-    assert owned.last_error.detail_code == code
+    from retail_agent.validation import DecisionRejected, check_target
+
+    with pytest.raises(DecisionRejected) as exc:
+        check_target(owned, proposed)
+    assert exc.value.code == code
+    assert (
+        owned.last_error.detail_code == code
+        or owned.inferences[0].rejection == "unadvertised_tool"
+    )
     assert owned.target_order_id is None and not reply.tool_calls
 
 
@@ -912,7 +1103,11 @@ def test_canonical_proposal_is_bound_to_customer_confirmation(agent, owned):
     )
 
 
-def test_authentication_then_intent_replays_failed_simulation_transition(agent, env):
+@pytest.mark.parametrize("intent_handling", ["intent-legacy", "intent-split"])
+def test_authentication_then_intent_replays_failed_simulation_transition(
+    agent, env, intent_handling
+):
+    agent.intent_handling = intent_handling
     order = next(
         o
         for o in sorted(env.tools.db.orders.values(), key=lambda o: o.order_id)
@@ -942,6 +1137,9 @@ def test_authentication_then_intent_replays_failed_simulation_transition(agent, 
     ) as provider:
         lookup, _ = agent.generate_next_message(identity, state)
     assert provider.call_count == 1 and len(lookup.tool_calls) == 1
+    assert "set_intent" in {
+        t["function"]["name"] for t in provider.call_args.kwargs["tools"]
+    }
     assert lookup.tool_calls[0].name == "get_user_details"
     assert state.pending_tool_call.read_caller == "python"
     profile = ToolMessage(
@@ -958,6 +1156,9 @@ def test_authentication_then_intent_replays_failed_simulation_transition(agent, 
         provider.call_count == 1
         and question.content == "Which order would you like to cancel?"
     )
+    assert "set_intent" not in {
+        t["function"]["name"] for t in provider.call_args.kwargs["tools"]
+    }
     bare = order.order_id.removeprefix("#")
     with patch(
         "retail_agent.llm.litellm.completion",
@@ -975,12 +1176,31 @@ def test_authentication_then_intent_replays_failed_simulation_transition(agent, 
         for t in provider.call_args_list[0].kwargs["tools"]
     }
     assert order.order_id in schemas["set_order"]["properties"]["order_id"]["enum"]
+    assert schemas[
+        "set_intent" if intent_handling == "intent-legacy" else "change_intent"
+    ]["properties"]["intent"]["enum"] == ["unsupported"]
     assert "get_user_details" not in schemas
     assert lookup.tool_calls[0].name == "get_order_details" and not lookup.content
     assert lookup.tool_calls[0].arguments == {"order_id": order.order_id}
     assert state.pending_tool_call.read_caller == "python"
     assert not any(record.rejection for record in state.inferences)
     assert not state.order_verified and not state.validation_history
+    observation = ToolMessage(
+        role="tool", id=lookup.tool_calls[0].id, content=order.model_dump_json()
+    )
+    with patch(
+        "retail_agent.llm.litellm.completion",
+        return_value=propose(ACTION.model_copy(update={"order_id": order.order_id})),
+    ) as provider:
+        proposal, _ = agent.generate_next_message(observation, state)
+    assert "set_intent" not in {
+        t["function"]["name"] for t in provider.call_args.kwargs["tools"]
+    }
+    assert (
+        state.order_verified
+        and state.presentation
+        and order.order_id in proposal.content
+    )
     assert env.get_db_hash() == db_hash
 
 
@@ -1074,10 +1294,10 @@ def test_valid_profile_is_reused_and_identity_change_invalidates_it(agent, owned
         ),
         ("set_order", {"order_id": "#PRIVATE"}, "unauthorized_order_reference"),
         ("set_order", {"order_id": "#B"}, "unsupported_order_reference"),
-        ("set_intent", {"intent": "cancel"}, "objective_already_recorded"),
     ],
 )
 def test_specific_recovery_and_private_trace(agent, owned, name, arguments, code):
+    owned.target_order_id = owned.order_details = None
     with patch(
         "retail_agent.llm.litellm.completion", return_value=read(name, **arguments)
     ) as provider:
@@ -1235,10 +1455,10 @@ def test_experimental_binding_does_not_prove_a_synthetic_approval_is_semantic_co
             "interrupted",
             "set_order",
             {"order_id": "#B"},
-            "#B",
+            "#A",
             "cancel",
             None,
-            "get_order_details",
+            None,
         ),
         (
             "I gave you the wrong account information.",
@@ -1265,8 +1485,8 @@ def test_experimental_binding_does_not_prove_a_synthetic_approval_is_semantic_co
             "interrupted",
             "set_intent",
             {"intent": "unsupported"},
-            None,
-            "unsupported",
+            "#A",
+            "cancel",
             None,
             None,
         ),
@@ -1275,8 +1495,8 @@ def test_experimental_binding_does_not_prove_a_synthetic_approval_is_semantic_co
             "rejected_and_interrupted",
             "set_intent",
             {"intent": "unsupported"},
-            None,
-            "unsupported",
+            "#A",
+            "cancel",
             None,
             None,
         ),
@@ -1285,10 +1505,10 @@ def test_experimental_binding_does_not_prove_a_synthetic_approval_is_semantic_co
             "rejected_and_interrupted",
             "set_order",
             {"order_id": "#B"},
-            "#B",
+            "#A",
             "cancel",
             None,
-            "get_order_details",
+            None,
         ),
     ],
 )
@@ -1322,9 +1542,17 @@ def test_experimental_interruption_delegates_once(
     )
     assert "proposal_index" in initial and "proposal_index" not in delegated
     names = {tool["function"]["name"] for tool in second["tools"]}
-    assert function in names and names.isdisjoint(
-        {"interpret_confirmation", "interpret_proposal_reply"}
+    assert names.isdisjoint(
+        {
+            "set_intent",
+            "set_order",
+            "interpret_confirmation",
+            "interpret_proposal_reply",
+        }
     )
+    assert (function in names) == (function not in {"set_intent", "set_order"})
+    if function in {"set_intent", "set_order"}:
+        assert owned.inferences[-1].rejection == "unadvertised_tool"
     assert owned.target_order_id == target and owned.intent == intent
     assert owned.termination_reason == termination and owned.confirmed_action is None
     assert not owned.validation_history
@@ -1338,36 +1566,27 @@ def test_experimental_interruption_delegates_once(
 
 @pytest.mark.parametrize("text", ["Has it shipped?", "Yes, but has it shipped?"])
 def test_experimental_followup_requires_a_fresh_confirmation(
-    classifier_agent, owned, env, text
+    classifier_agent, owned, text
 ):
     turn(classifier_agent, owned, "I ordered by mistake.", propose())
-    lookup = turn(
+    evidence = owned.order_details
+    reply = turn(
         classifier_agent,
         owned,
         text,
         classify("interrupted"),
         read("get_order_details", order_id="#A"),
     )
-    assert lookup.tool_calls[0].name == "get_order_details"
+    assert (
+        not reply.tool_calls and owned.inferences[-1].rejection == "unadvertised_tool"
+    )
     assert owned.proposed_action == ACTION and owned.presentation is None
-    assert owned.order_verified and not owned.validation_history
-    real = next(o for o in env.tools.db.orders.values() if o.status == "pending")
-    order = real.model_copy(update={"order_id": "#A", "user_id": owned.customer_id})
-    with patch(
-        "retail_agent.llm.litellm.completion",
-        side_effect=[propose()],
-    ) as provider:
-        reply, _ = classifier_agent.generate_next_message(
-            ToolMessage(
-                role="tool", id=lookup.tool_calls[0].id, content=order.model_dump_json()
-            ),
-            owned,
-        )
-    assert provider.call_count == 1 and not reply.tool_calls
-    names = {tool["function"]["name"] for tool in provider.call_args.kwargs["tools"]}
-    assert "interpret_proposal_reply" not in names and owned.confirmed_action is None
-    assert owned.presentation.proposal_index == 4
-    write = turn(classifier_agent, owned, "Yes.", classify("approved", question=4))
+    assert owned.order_details == evidence and not owned.validation_history
+    reply = turn(
+        classifier_agent, owned, "Show me the cancellation proposal again.", propose()
+    )
+    assert not reply.tool_calls and owned.presentation.proposal_index == 6
+    write = turn(classifier_agent, owned, "Yes.", classify("approved", question=6))
     assert write.tool_calls[0].name == "cancel_pending_order"
 
 
@@ -1471,3 +1690,635 @@ def test_experimental_interruption_cannot_delegate_past_step_budget(
     reply = turn(classifier_agent, owned, "Has it shipped?", classify("interrupted"))
     assert not reply.tool_calls and owned.termination_reason == "step_limit_reached"
     assert owned.presentation is owned.confirmed_action is None
+
+
+@pytest.fixture
+def independent_agent(env):
+    mock = Mock()
+    regions = ConfidenceRegions(low=0.2, high=0.8)
+    agent = ExperimentalJevConfirmationAgent(
+        tools=env.get_tools(),
+        domain_policy=env.get_policy(),
+        classifier=ConfirmationClassifier(
+            mock, RoutingThresholds(q7=regions, q8=regions, q9=regions)
+        ),
+    )
+    return agent, mock
+
+
+def route_reply(question=2):
+    return decision(
+        "interpret_confirmation", proposal_index=question, reply_index=question + 1
+    )
+
+
+def classification(*, q1=0.4, q2=0, q3=0, q4=0, q5=0.97, q7=0.1, q8=0.1, q9=0.1):
+    return Classification(
+        authorization=AuthorizationVerification(
+            evidence=AuthorizationEvidence(q1=q1, q2=q2, q3=q3, q4=q4, q5=q5),
+            model="jev-1.16.0",
+            latency_seconds=0.1,
+        ),
+        routing_signals=RoutingSignals(q7=q7, q8=q8, q9=q9),
+    )
+
+
+def test_d_exact_projection_and_bound_only_wire_change(independent_agent, owned):
+    agent, verifier = independent_agent
+    assert build_context(owned, agent.domain_policy, agent.tools) == build_context(
+        owned, agent.domain_policy, agent.tools, independent_confirmation=True
+    )
+    question = turn(agent, owned, "I ordered by mistake.", propose())
+    verifier.assert_not_called()
+    reply_text = " Yes, cancel it! "
+    bound = owned.model_copy(deep=True)
+    bound.conversation_history.append(UserMessage.text(reply_text))
+    original = build_context(bound, agent.domain_policy, agent.tools)
+    experimental = build_context(
+        bound, agent.domain_policy, agent.tools, independent_confirmation=True
+    )
+    assert original.messages[-1] == experimental.messages[-1]
+    assert [s["function"]["name"] for s in original.tools] == [
+        s["function"]["name"] for s in experimental.tools
+    ]
+    changes = {
+        a["function"]["name"]
+        for a, b in zip(original.tools, experimental.tools, strict=True)
+        if a != b
+    }
+    assert changes == {"interpret_confirmation", "respond"}
+    function = next(
+        t["function"]
+        for t in experimental.tools
+        if t["function"]["name"] == "interpret_confirmation"
+    )
+    assert (
+        function["strict"] and function["parameters"]["additionalProperties"] is False
+    )
+    assert function["parameters"]["required"] == ["proposal_index", "reply_index"]
+    assert (
+        "Classify unclear or conditional replies as ambiguous"
+        not in experimental.messages[0]["content"]
+    )
+    verifier.return_value = classification(
+        q1=0.97, q2=0.4, q3=0.4, q4=0.4, q7=1, q8=1, q9=1
+    )
+    response = turn(agent, owned, reply_text, route_reply())
+    verifier.assert_called_once()
+    state = verifier.call_args.args[0]
+    assert state.model_dump(mode="json") == {
+        "proposed_transaction": {
+            "action": ACTION.name,
+            "order_id": "#A",
+            "reason": ACTION.reason,
+        },
+        "confirmation_question": question.content,
+        "customer_reply": reply_text,
+    }
+    assert response.tool_calls[0].name == ACTION.name and not response.content
+    assert owned.validation_history[owned.pending_tool_call.call_id].valid
+    turn(agent, owned, "Yes, cancel it again.")
+    verifier.assert_called_once()
+
+
+def test_d_q5_veto_can_only_reconfirm_even_when_other_signals_pass(
+    independent_agent, owned
+):
+    agent, verifier = independent_agent
+    question = turn(agent, owned, "I ordered by mistake.", propose())
+    verifier.return_value = classification(q1=1, q5=0.96)
+    reply = turn(agent, owned, "Yes, go ahead.", route_reply())
+    assert reply.content == question.content
+    assert not reply.tool_calls
+    assert owned.confirmed_action is None and not owned.validation_history
+    check = owned.inferences[-1].confirmation_check
+    assert check["authorization"]["blockers"] == ["insufficient_object_of_consent"]
+    assert check["authorization"]["thresholds"]["min_object_of_consent"] == 0.97
+
+
+def test_d_rejects_old_luna_schema_and_stale_binding(independent_agent, owned):
+    agent, verifier = independent_agent
+    turn(agent, owned, "I ordered by mistake.", propose())
+    old = owned.model_copy(deep=True)
+    turn(agent, old, "Yes.", interpret("approved"), interpret("approved"))
+    assert old.status == "terminated" and not old.validation_history
+    reply = turn(agent, owned, "Yes.", route_reply(0))
+    verifier.assert_not_called()
+    assert not reply.tool_calls and owned.presentation is None
+    assert not owned.validation_history
+
+
+@pytest.mark.parametrize(
+    "failure", ("invalid_B", "technical_A", "provider_exception", "conflict")
+)
+def test_d_failure_or_conflict_only_clarifies(independent_agent, owned, failure):
+    agent, verifier = independent_agent
+    turn(agent, owned, "I ordered by mistake.", propose())
+    verifier.return_value = classification(q8=1, q9=1)
+    if failure == "invalid_B":
+        verifier.return_value = classification(q8=1).model_copy(
+            update={
+                "routing_issues": (
+                    VerificationIssue(code="invalid_answer", question="q7"),
+                ),
+            }
+        )
+    elif failure == "technical_A":
+        verifier.return_value = Classification(
+            authorization=AuthorizationVerification(
+                latency_seconds=0, issues=(VerificationIssue(code="timeout"),)
+            ),
+            routing_signals=RoutingSignals(q7=1, q8=1, q9=0),
+        )
+    elif failure == "provider_exception":
+        verifier.side_effect = RuntimeError("private")
+    reply = turn(agent, owned, "My answer is complicated.", route_reply())
+    verifier.assert_called_once()
+    assert reply.content == "Could you clarify what you'd like me to do?"
+    assert (
+        owned.status == "active"
+        and owned.presentation is owned.confirmed_action is None
+    )
+    assert not owned.validation_history
+
+
+@pytest.mark.parametrize("destination", ("decline", "terminate", "reconfirm"))
+def test_d_nonapproval_transitions(independent_agent, owned, destination):
+    agent, verifier = independent_agent
+    prompt = turn(agent, owned, "I ordered by mistake.", propose())
+    verifier.return_value = classification(
+        q7=1 if destination == "decline" else 0,
+        q8=1 if destination == "terminate" else 0,
+    )
+    reply = turn(agent, owned, "I don't know.", route_reply())
+    assert not reply.tool_calls and not owned.validation_history
+    if destination == "reconfirm":
+        assert (
+            reply.content == prompt.content and owned.presentation.proposal_index == 4
+        )
+        verifier.return_value = classification(q1=0.99)
+        reply = turn(agent, owned, "Yes.", route_reply(4))
+        assert reply.tool_calls[0].name == ACTION.name
+    elif destination == "decline":
+        assert reply.content.startswith("I won't proceed")
+        assert (
+            owned.presentation is None
+            and owned.status == "active"
+            and owned.order_verified
+        )
+        assert owned.proposed_action is None
+    else:
+        assert owned.status == "terminated" and owned.termination_reason == "cancelled"
+        assert owned.presentation is owned.proposed_action is None
+
+
+@pytest.mark.parametrize(
+    "kind", ("order", "reason", "followup", "objective", "declined_reproposal")
+)
+def test_d_delegates_original_reply_once(independent_agent, owned, kind):
+    agent, verifier = independent_agent
+    turn(agent, owned, "I ordered by mistake.", propose())
+    verifier.return_value = classification(
+        q7=int(kind in ("objective", "declined_reproposal")), q9=1
+    )
+    revised = ACTION.model_copy(update={"reason": "no longer needed"})
+    text, response = {
+        "order": ("Keep #A. Cancel #B instead.", update("set_order", order_id="#B")),
+        "reason": ("Actually, I no longer need it.", propose(revised)),
+        "followup": (
+            "Before you cancel, check whether it has shipped.",
+            read("get_order_details", order_id="#A"),
+        ),
+        "objective": (
+            "No, keep it and return the order instead.",
+            update("set_intent", intent="unsupported"),
+        ),
+        "declined_reproposal": (
+            "Don't cancel this one. What are my options?",
+            propose(),
+        ),
+    }[kind]
+    reply = turn(agent, owned, text, route_reply(), response)
+    verifier.assert_called_once()
+    assert sum(message.content == text for message in owned.conversation_history) == 1
+    assert owned.confirmed_action is None and not owned.validation_history
+    if kind == "reason":
+        assert owned.presentation.action == revised and revised.reason in reply.content
+    else:
+        assert owned.presentation is None and not reply.tool_calls
+        assert reply.content == "Could you clarify what you'd like me to do?"
+        if kind in ("order", "objective", "followup"):
+            assert owned.intent == "cancel" and owned.status == "active"
+            assert owned.target_order_id == "#A"
+            assert owned.inferences[-1].rejection == "unadvertised_tool"
+
+
+def test_d_delegation_disables_classification_and_additional_inferences(
+    independent_agent, owned
+):
+    agent, verifier = independent_agent
+    turn(agent, owned, "I ordered by mistake.", propose())
+    verifier.return_value = classification(q9=1)
+    reply = turn(
+        agent, owned, "Please check the status first.", route_reply(), route_reply()
+    )
+    verifier.assert_called_once()
+    assert not reply.tool_calls and not owned.validation_history
+    assert owned.presentation is None
+
+
+def test_d_alternative_function_does_not_invoke_jev(independent_agent, owned):
+    agent, verifier = independent_agent
+    turn(agent, owned, "I ordered by mistake.", propose())
+    turn(agent, owned, "End the entire request.", update("withdraw_request"))
+    verifier.assert_not_called()
+    assert owned.termination_reason == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("reply", "scores"),
+    [
+        ("Only if you guarantee a refund.", {"q2": 0.8, "q1": 1, "q9": 1}),
+        ("Check tracking before you cancel.", {"q3": 0.8, "q1": 1, "q9": 1}),
+        ("Use gift credit instead.", {"q4": 0.8, "q1": 1, "q9": 1}),
+        ("No, please keep it.", {"q7": 1}),
+        ("Please end the whole request.", {"q8": 1}),
+        ("Never mind.", {"q7": 0.5, "q8": 0.5}),
+        ("Cancel it and leave it active.", {"q4": 0.8, "q1": 1, "q8": 1, "q9": 1}),
+    ],
+)
+def test_d_nonapprovals_never_emit_cancellation(
+    independent_agent, owned, reply, scores
+):
+    agent, verifier = independent_agent
+    turn(agent, owned, "Ordered by mistake.", propose())
+    verifier.return_value = classification(**scores)
+    responses = [route_reply()]
+    if scores.get("q9") == 1 and scores.get("q8") != 1:
+        responses.append(read("get_order_details", order_id="#A"))
+    response = turn(agent, owned, reply, *responses)
+    verifier.assert_called_once()
+    assert all(call.name != ACTION.name for call in response.tool_calls or [])
+    assert owned.confirmed_action is None and not owned.validation_history
+    check = next(r.confirmation_check for r in owned.inferences if r.confirmation_check)
+    assert not check["authorization"]["passed"]
+    assert "write_call_id" not in check
+
+
+@pytest.mark.parametrize("after_veto", ["approve", "correct", "withdraw"])
+def test_d_fresh_input_after_incorrect_veto(independent_agent, owned, after_veto):
+    agent, verifier = independent_agent
+    turn(agent, owned, "Ordered by mistake.", propose())
+    verifier.return_value = classification(q1=1, q5=0.96)
+    turn(agent, owned, "I authorize this cancellation.", route_reply())
+    assert owned.status == "active" and owned.presentation.proposal_index == 4
+    assert not owned.validation_history
+    if after_veto == "withdraw":
+        turn(agent, owned, "End the entire request.", update("withdraw_request"))
+        assert verifier.call_count == 1 and owned.status == "terminated"
+        assert not owned.validation_history
+        return
+    expected = ACTION
+    if after_veto == "correct":
+        expected = ACTION.model_copy(update={"reason": "no longer needed"})
+        patched = classification(q1=1, q4=1, q9=1)
+        verifier.return_value = patched
+        turn(
+            agent,
+            owned,
+            "The reason is now that I no longer need it.",
+            route_reply(4),
+            propose(expected),
+        )
+        assert owned.presentation.action == expected and not owned.validation_history
+    verifier.return_value = classification(q1=1)
+    response = turn(
+        agent,
+        owned,
+        "Yes, cancel it now.",
+        route_reply(owned.presentation.proposal_index),
+    )
+    (call,) = response.tool_calls
+    assert call.arguments == expected.model_dump(exclude={"name"})
+    assert len(owned.validation_history) == 1
+    check = owned.inferences[-1].confirmation_check
+    assert check["write_call_id"] == call.id
+    assert check["reply_index"] == owned.confirmed_action.reply_index
+
+
+def test_d_reply_without_proposal_and_alternative_write_requests_do_not_reach_jev(
+    independent_agent, owned
+):
+    agent, verifier = independent_agent
+    turn(agent, owned, "Go ahead.", route_reply(0), route_reply(0))
+    verifier.assert_not_called()
+    assert not owned.validation_history
+    assert owned.pending_tool_call is None
+
+
+def test_d_replaces_binding_during_provider_call_without_consuming_stale_pass(
+    independent_agent, owned
+):
+    agent, verifier = independent_agent
+    turn(agent, owned, "Ordered by mistake.", propose())
+    revised = ACTION.model_copy(update={"reason": "no longer needed"})
+
+    def replace(_payload):
+        replace_proposal(owned, revised)
+        return classification(q1=1)
+
+    verifier.side_effect = replace
+    reply = turn(agent, owned, "Yes, proceed.", route_reply())
+    assert not reply.tool_calls and not owned.validation_history
+    check = owned.inferences[-1].confirmation_check
+    assert check["status"] == "binding_changed"
+    assert "authorization" not in check and "write_call_id" not in check
+
+
+@pytest.mark.parametrize("wire_failure", ["timeout", "unavailable", "malformed"])
+def test_d_provider_wire_failures_cannot_reach_set_b_or_emit(env, owned, wire_failure):
+    regions = ConfidenceRegions(low=0.2, high=0.8)
+    settings = JevSettings(api_key=SecretStr("PRIVATE-KEY"), model="jev-1.16.0")
+    agent = ExperimentalJevConfirmationAgent(
+        tools=env.get_tools(),
+        domain_policy=env.get_policy(),
+        classifier=ConfirmationClassifier(
+            lambda state: classify_jev(state, settings).result,
+            RoutingThresholds(q7=regions, q8=regions, q9=regions),
+        ),
+    )
+
+    def send(client, request, **kwargs):
+        if wire_failure == "timeout":
+            raise httpx.ReadTimeout("PRIVATE-FAILURE", request=request)
+        return httpx.Response(
+            503 if wire_failure == "unavailable" else 200,
+            request=request,
+            content=b"{",
+        )
+
+    turn(agent, owned, "Ordered by mistake.", propose())
+    with patch.object(
+        httpx.Client, "send", autospec=True, side_effect=send
+    ) as provider:
+        reply = turn(agent, owned, "Yes, proceed.", route_reply())
+    provider.assert_called_once()
+    check = owned.inferences[-1].confirmation_check
+    assert check["authorization"]["technical_failure"] and check["routing"] is None
+    assert not reply.tool_calls and not owned.validation_history
+    assert "PRIVATE" not in json.dumps(check)
+
+
+def test_d_write_boundary_rejects_missing_grant_after_valid_classification(
+    independent_agent, owned
+):
+    from retail_agent import orchestrator
+
+    agent, verifier = independent_agent
+    turn(agent, owned, "Ordered by mistake.", propose())
+    verifier.return_value = classification(q1=1)
+    original = orchestrator._start_cancellation
+
+    def lose_grant(*args, **kwargs):
+        assert kwargs["independent_confirmation"] and kwargs["grant"] is not None
+        return original(*args, **(kwargs | {"grant": None}))
+
+    with patch.object(orchestrator, "_start_cancellation", side_effect=lose_grant):
+        reply = turn(agent, owned, "Yes, please cancel.", route_reply())
+    assert not reply.tool_calls and not owned.validation_history
+    assert owned.confirmed_action is None
+    check = owned.inferences[-1].confirmation_check
+    assert check["authorization"]["passed"]
+    assert check["write_status"] == "missing_or_stale_authorization"
+    assert "write_call_id" not in check
+
+
+def test_d_raw_write_tool_selection_has_no_authorization_path(independent_agent, owned):
+    agent, verifier = independent_agent
+    turn(agent, owned, "Ordered by mistake.", propose())
+    raw_write = decision(
+        "cancel_pending_order", order_id=ACTION.order_id, reason=ACTION.reason
+    )
+    reply = turn(agent, owned, "Yes, please cancel.", raw_write, raw_write)
+    verifier.assert_not_called()
+    assert not reply.tool_calls and not owned.validation_history
+    assert owned.inferences[-1].function_name == "<unrecognized>"
+    assert owned.inferences[-1].rejection is not None
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"), [(None, "cancel"), ("cancel", "unsupported")]
+)
+def test_intent_available_on_first_decision_only(agent, owned, initial, replacement):
+    owned.intent = initial
+    text = (
+        "Please cancel my order."
+        if initial is None
+        else "Actually, I want to return it."
+    )
+    with patch(
+        "retail_agent.llm.litellm.completion",
+        side_effect=[
+            update("set_intent", intent=replacement),
+            decision("respond", kind="clarify"),
+        ],
+    ) as provider:
+        reply, _ = agent.generate_next_message(UserMessage.text(text), owned)
+    first, second = [
+        {t["function"]["name"]: t["function"]["parameters"] for t in c.kwargs["tools"]}
+        for c in provider.call_args_list
+    ]
+    assert first["set_intent"]["properties"]["intent"]["enum"] == (
+        ["cancel", "unsupported"] if initial is None else ["unsupported"]
+    )
+    assert "set_intent" not in second
+    assert owned.intent == replacement and not reply.tool_calls
+    if replacement == "unsupported":
+        assert owned.target_order_id is None and owned.order_details is None
+
+
+def test_ineligible_intent_change_is_rejected_after_parsing(agent, owned):
+    from retail_agent import orchestrator
+    from retail_agent.llm import UpdateObjective
+
+    evidence = (
+        owned.target_order_id,
+        owned.identity,
+        owned.customer_details,
+        owned.order_details,
+    )
+    original = orchestrator.request_decision
+
+    def request(state, policy, tools, **kwargs):
+        if state.last_error is not None:
+            return original(state, policy, tools, **kwargs)
+        decision = UpdateObjective(
+            decision_type="update_objective", change="set_intent", intent="unsupported"
+        )
+        state.inferences.append(
+            InferenceRecord(stage=state.stage, model="synthetic", latency_seconds=0)
+        )
+        return decision
+
+    stored = UserMessage.text("Please cancel #A.")
+    owned.conversation_history.append(stored)
+    unsolicited = ToolMessage(role="tool", id="synthetic-result", content="unused")
+    with (
+        patch.object(orchestrator, "request_decision", side_effect=request),
+        patch.object(orchestrator, "_observe"),
+        patch(
+            "retail_agent.llm.litellm.completion",
+            return_value=decision("respond", kind="clarify"),
+        ),
+    ):
+        reply, _ = agent.generate_next_message(unsolicited, owned)
+    first = owned.inferences[0]
+    assert first.rejection == "intent_change_unavailable"
+    assert owned.intent == "cancel" and not reply.tool_calls
+    assert (
+        owned.target_order_id,
+        owned.identity,
+        owned.customer_details,
+        owned.order_details,
+    ) == evidence
+
+
+def test_format_correction_retries_first_customer_decision(agent, owned):
+    turn(
+        agent,
+        owned,
+        "Actually, can I return it?",
+        model_reply(content="invalid"),
+        update("set_intent", intent="unsupported"),
+        decision("respond", kind="clarify"),
+    )
+    assert owned.intent == "unsupported"
+    assert [r.format_retry for r in owned.inferences] == [0, 1, 0]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "text"),
+    [
+        ("cancel", "unsupported", "Actually I want to return it."),
+        ("unsupported", "cancel", "Actually, please cancel the order."),
+    ],
+)
+def test_split_intent_customer_change_uses_existing_transition(
+    agent, owned, old, new, text
+):
+    agent.intent_handling = "intent-split"
+    owned.intent = old
+    allowed, correction = (
+        update("change_intent", intent=new),
+        decision("respond", kind="clarify"),
+    )
+    with patch(
+        "retail_agent.llm.litellm.completion", side_effect=[allowed, correction]
+    ) as provider:
+        reply, _ = agent.generate_next_message(UserMessage.text(text), owned)
+    first, second = [
+        {t["function"]["name"] for t in c.kwargs["tools"]}
+        for c in provider.call_args_list
+    ]
+    assert "change_intent" in first and "set_intent" not in first
+    assert {"change_intent", "set_intent"}.isdisjoint(second)
+    assert owned.intent == new and not reply.tool_calls
+    assert owned.inferences[0].function_name == "change_intent"
+    assert owned.inferences[0].normalized_decision["change"] == "set_intent"
+
+
+@pytest.mark.parametrize(
+    ("payload", "source", "error"),
+    [
+        (
+            {"change": "set_intent", "intent": "unsupported"},
+            "change_intent",
+            "intent_change_unavailable",
+        ),
+        (
+            {"change": "correct_order"},
+            "dispute_order_details",
+            "order_correction_unavailable",
+        ),
+        (
+            {"change": "set_order", "order_id": "#B"},
+            "set_order",
+            "order_change_unavailable",
+        ),
+    ],
+)
+def test_split_tool_result_rejects_injected_objective_change(
+    agent, owned, payload, source, error
+):
+    from retail_agent import orchestrator
+    from retail_agent.llm import UpdateObjective
+
+    agent.intent_handling = "intent-split"
+    owned.conversation_history.append(
+        UserMessage.text("Actually, I want to cancel #B.")
+    )
+    before = (owned.intent, owned.target_order_id, owned.order_details)
+    normalized = UpdateObjective(decision_type="update_objective", **payload)
+
+    def inject(_context):
+        return normalized, InferenceRecord(
+            stage="investigate",
+            model="synthetic",
+            latency_seconds=0,
+            function_name=source,
+        )
+
+    unsolicited = ToolMessage(role="tool", id="synthetic-result", content="unused")
+    with (
+        patch.object(orchestrator, "_observe"),
+        patch.object(orchestrator, "infer", side_effect=inject),
+    ):
+        reply, _ = agent.generate_next_message(unsolicited, owned)
+    assert not reply.tool_calls
+    assert (owned.intent, owned.target_order_id, owned.order_details) == before
+    assert {r.rejection for r in owned.inferences} == {error}
+
+
+def test_split_new_customer_order_correction_still_emits_read(agent, owned):
+    agent.intent_handling = "intent-split"
+    reply = turn(agent, owned, "Cancel #B instead.", update("set_order", order_id="#B"))
+    assert reply.tool_calls[0].name == "get_order_details"
+    assert reply.tool_calls[0].arguments == {"order_id": "#B"}
+    assert owned.target_order_id == "#B" and owned.order_details is None
+
+
+def test_initial_order_selection_after_profile_result(agent, env):
+    agent.intent_handling = "intent-split"
+    state = agent.get_init_state([AssistantMessage.text("Welcome")])
+    order = next(o for o in env.tools.db.orders.values() if o.status == "pending")
+    customer = env.tools.db.users[order.user_id]
+    turn(
+        agent,
+        state,
+        f"Cancel {order.order_id}. My email is {customer.email}.",
+        update("set_intent", intent="cancel"),
+        read("find_user_id_by_email", email=customer.email),
+    )
+    profile, _ = agent.generate_next_message(
+        ToolMessage(
+            role="tool", id=state.pending_tool_call.call_id, content=customer.user_id
+        ),
+        state,
+    )
+    assert profile.tool_calls[0].name == "get_user_details"
+    with patch(
+        "retail_agent.llm.litellm.completion",
+        return_value=update("set_order", order_id=order.order_id),
+    ) as provider:
+        reply, _ = agent.generate_next_message(
+            ToolMessage(
+                role="tool",
+                id=profile.tool_calls[0].id,
+                content=customer.model_dump_json(),
+            ),
+            state,
+        )
+    names = {t["function"]["name"] for t in provider.call_args.kwargs["tools"]}
+    assert "set_order" in names and {"set_intent", "change_intent"}.isdisjoint(names)
+    assert state.target_order_id == order.order_id
+    assert reply.tool_calls[0].name == "get_order_details"

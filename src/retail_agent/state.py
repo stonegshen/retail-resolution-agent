@@ -20,6 +20,7 @@ TerminationReason = Literal[
     "completed", "rejected", "cancelled", "failed", "escalated", "step_limit_reached"
 ]
 Intent = Literal["cancel", "unsupported"]
+IntentHandling = Literal["intent-legacy", "intent-split"]
 
 
 class Snapshot(BaseModel):
@@ -194,6 +195,9 @@ class InferenceRecord(Snapshot):
     evidence_retry: NonNegativeInt = 0
     format_retry: NonNegativeInt = 0
     rejection_state: dict[str, str | int | bool | None] | None = None
+    confirmation_check: dict | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class WorkflowState(BaseModel):

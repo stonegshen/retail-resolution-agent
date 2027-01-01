@@ -916,6 +916,7 @@ name = "retail-resolution-agent"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "pydantic" },
     { name = "tau2" },
 ]
@@ -928,6 +929,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.29,<1" },
     { name = "pydantic", specifier = ">=2.14.4,<3" },
     { name = "tau2", git = "https://github.com/sierra-research/tau2-bench.git?rev=fc0055dc4e0a316c3f83133267fbd6faaa770992" },
 ]
